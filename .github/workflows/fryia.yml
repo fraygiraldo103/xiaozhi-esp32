@@ -1,0 +1,30 @@
+name: Compilar FryIA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compilar bread-compact-wifi-lcd (ST7735, espanol, Jarvis, audio estereo)
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py bread-compact-wifi-lcd \
+            --name bread-compact-wifi-lcd \
+            --language es-ES \
+            --wake-word wn9_jarvis_tts \
+            --build-options-json '{"display_model":"LCD_ST7735_128X160"}'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fryia-merged-binary
+          path: build/merged-binary.bin
+          if-no-files-found: error
