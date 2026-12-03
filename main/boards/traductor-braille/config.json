@@ -1,0 +1,12 @@
+{
+    "type": "traductor-braille",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "traductor-braille",
+            "sdkconfig_append": [
+                "CONFIG_LCD_ST7735_128X160=y"
+            ]
+        }
+    ]
+}
