@@ -13,16 +13,15 @@ jobs:
       image: espressif/idf:release-v6.1
     steps:
       - uses: actions/checkout@v7
-      - name: Compilar bread-compact-wifi-lcd (ST7735, espanol, Jarvis, audio estereo)
+      - name: Compilar traductor-braille (ST7735, espanol, Jarvis)
         shell: bash
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           source "$IDF_PATH/export.sh"
-          python scripts/build.py bread-compact-wifi-lcd \
-            --name bread-compact-wifi-lcd \
+          python scripts/build.py traductor-braille \
+            --name traductor-braille \
             --language es-ES \
-            --wake-word wn9_jarvis_tts \
-            --build-options-json '{"display_model":"LCD_ST7735_128X160"}'
+            --wake-word wn9_jarvis_tts
       - uses: actions/upload-artifact@v7
         with:
           name: fryia-merged-binary
