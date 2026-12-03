@@ -1,0 +1,79 @@
+#ifndef _BOARD_CONFIG_H_
+#define _BOARD_CONFIG_H_
+
+// Traductor Braille FryIA - ESP32-S3 N16R8
+// Basada en bread-compact-wifi-lcd. Pines segun el cableado real (3 dic 2026).
+
+#include <driver/gpio.h>
+
+// ---------------- Audio (I2S simplex) ----------------
+#define AUDIO_INPUT_SAMPLE_RATE  16000
+#define AUDIO_OUTPUT_SAMPLE_RATE 24000
+
+#define AUDIO_I2S_MIC_GPIO_WS   GPIO_NUM_4   // INMP441 WS
+#define AUDIO_I2S_MIC_GPIO_SCK  GPIO_NUM_5   // INMP441 SCK
+#define AUDIO_I2S_MIC_GPIO_DIN  GPIO_NUM_6   // INMP441 SD
+#define AUDIO_I2S_SPK_GPIO_DOUT GPIO_NUM_7   // NS4168 DIN
+#define AUDIO_I2S_SPK_GPIO_BCLK GPIO_NUM_15  // NS4168 BCL
+#define AUDIO_I2S_SPK_GPIO_LRCK GPIO_NUM_16  // NS4168 LRC
+
+// ---------------- Boton y LED ----------------
+#define BUILTIN_LED_GPIO        GPIO_NUM_48
+#define BOOT_BUTTON_GPIO        GPIO_NUM_0
+
+// ---------------- Pantalla TFT ST7735 128x160 (SPI) ----------------
+#define DISPLAY_BACKLIGHT_PIN GPIO_NUM_42
+#define DISPLAY_MOSI_PIN      GPIO_NUM_47
+#define DISPLAY_CLK_PIN       GPIO_NUM_21
+#define DISPLAY_DC_PIN        GPIO_NUM_40
+#define DISPLAY_RST_PIN       GPIO_NUM_45
+#define DISPLAY_CS_PIN        GPIO_NUM_41
+
+#ifdef CONFIG_LCD_ST7735_128X160
+#define DISPLAY_WIDTH   128
+#define DISPLAY_HEIGHT  160
+#define DISPLAY_MIRROR_X true
+#define DISPLAY_MIRROR_Y true
+#define DISPLAY_SWAP_XY false
+#define DISPLAY_INVERT_COLOR    false
+#define DISPLAY_RGB_ORDER  LCD_RGB_ELEMENT_ORDER_RGB
+#define DISPLAY_OFFSET_X  0
+#define DISPLAY_OFFSET_Y  0
+#define DISPLAY_BACKLIGHT_OUTPUT_INVERT false
+#define DISPLAY_SPI_MODE 0
+#else
+#error "Traductor Braille: selecciona la pantalla ST7735 128*160 (CONFIG_LCD_ST7735_128X160)"
+#endif
+
+// ---------------- Bus I2C: INA226, INA219, PCA9685 ----------------
+#define BRAILLE_I2C_PORT        I2C_NUM_0
+#define BRAILLE_I2C_SDA_PIN     GPIO_NUM_17
+#define BRAILLE_I2C_SCL_PIN     GPIO_NUM_18
+#define BRAILLE_I2C_FREQ_HZ     400000
+
+#define INA226_I2C_ADDR         0x40   // corriente del solenoide C0
+#define INA219_I2C_ADDR         0x41   // corriente total (puente A0)
+#define PCA9685_I2C_ADDR        0x42   // salidas a solenoides (puente A1)
+
+// OE del PCA9685: activo en bajo. En alto = todas las salidas apagadas.
+// Lleva pull-up externo de 10 kOhm a 3,3 V.
+#define PCA9685_OE_PIN          GPIO_NUM_8
+
+// Shunts
+#define INA226_SHUNT_OHMS       0.100f  // R100 del modulo
+#define INA219_SHUNT_OHMS       0.050f  // dos 0,1 Ohm en paralelo (R100 retirada)
+
+// ---------------- Multiplexor 74HC4067 (teclado) ----------------
+#define MUX_S0_PIN              GPIO_NUM_14
+#define MUX_S1_PIN              GPIO_NUM_13
+#define MUX_S2_PIN              GPIO_NUM_12
+#define MUX_S3_PIN              GPIO_NUM_11
+#define MUX_SIG_PIN             GPIO_NUM_10
+#define MUX_NUM_KEYS            12      // C0..C11 = DI1..DI12, activo en bajo
+
+// ---------------- Termopar MAX6675 (SPI por software) ----------------
+#define MAX6675_SO_PIN          GPIO_NUM_9
+#define MAX6675_CS_PIN          GPIO_NUM_46  // pin de arranque: solo salida
+#define MAX6675_SCK_PIN         GPIO_NUM_3   // pin de arranque: solo salida
+
+#endif // _BOARD_CONFIG_H_
