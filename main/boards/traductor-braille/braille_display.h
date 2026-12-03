@@ -22,7 +22,8 @@ struct PanelDatos {
     float c0_a = 0;
     bool temp_ok = false;
     float temp_c = 0;
-    bool teclas[12] = {};
+    bool teclas[12] = {};   // entrada oprimida o salida activa
+    int modo = 0;           // 0 normal, 1 escritura, 2 prueba, 3 falla
 };
 
 struct TemaPanel {
@@ -56,6 +57,8 @@ private:
     lv_obj_t* bolt_ = nullptr;
     lv_obj_t* total_val_ = nullptr;
     lv_obj_t* total_lbl_ = nullptr;
+    lv_obj_t* modo_lbl_ = nullptr;   // etiqueta ESCRITURA / PRUEBA / FALLA
+    int modo_ = 0;
     lv_obj_t* bar_bg_ = nullptr;
     lv_obj_t* bar_fill_ = nullptr;
     lv_obj_t* chips_[4] = {};
@@ -64,6 +67,7 @@ private:
     lv_obj_t* chip_val_[4] = {};
     lv_obj_t* divider_ = nullptr;
     lv_obj_t* cells_[2] = {};
+    lv_obj_t* cell_lbl_[2] = {};
     lv_obj_t* dots_[12] = {};
     bool panel_visible_ = false;
     int tema_ = 0;
@@ -113,12 +117,20 @@ private:
         lv_label_set_text(total_lbl_, "total");
         lv_obj_align(total_lbl_, LV_ALIGN_TOP_RIGHT, -5, 3);
 
-        bar_bg_ = Caja(panel_, 4, 27, 120, 4, 2);
+        modo_lbl_ = lv_label_create(panel_);
+        lv_obj_set_style_bg_opa(modo_lbl_, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(modo_lbl_, 4, 0);
+        lv_obj_set_style_pad_hor(modo_lbl_, 3, 0);
+        lv_label_set_text(modo_lbl_, "");
+        lv_obj_align(modo_lbl_, LV_ALIGN_TOP_RIGHT, -3, 3);
+        lv_obj_add_flag(modo_lbl_, LV_OBJ_FLAG_HIDDEN);
+
+        bar_bg_ = Caja(panel_, 4, 25, 120, 4, 2);
         bar_fill_ = Caja(bar_bg_, 0, 0, 0, 4, 2);
         lv_obj_set_style_bg_grad_dir(bar_fill_, LV_GRAD_DIR_HOR, 0);
 
         const int cx[4] = {4, 65, 4, 65};
-        const int cy[4] = {36, 36, 62, 62};
+        const int cy[4] = {33, 33, 57, 57};
         for (int i = 0; i < 4; i++) {
             chips_[i] = Caja(panel_, cx[i], cy[i], 59, 22, 6);
             chip_val_[i] = Texto(chips_[i], 18, 1, nullptr);
@@ -137,14 +149,18 @@ private:
         chip_icon_[3] = Texto(chips_[3], 1, 2, icon);
         lv_label_set_text(chip_icon_[3], MATERIAL_SYMBOLS_ARROW_UPWARD);
 
-        divider_ = Caja(panel_, 4, 90, 120, 1, 0);
+        divider_ = Caja(panel_, 4, 82, 120, 1, 0);
 
         for (int c = 0; c < 2; c++) {
-            int x0 = c ? 72 : 16;
-            cells_[c] = Caja(panel_, x0 - 6, 94, 52, 62, 7);
+            int x0 = c ? 76 : 12;
+            cell_lbl_[c] = Texto(panel_, x0 - 10, 82, nullptr);
+            lv_obj_set_width(cell_lbl_[c], 60);
+            lv_obj_set_style_text_align(cell_lbl_[c], LV_TEXT_ALIGN_CENTER, 0);
+            lv_label_set_text(cell_lbl_[c], c ? "Celda 2" : "Celda 1");
+            cells_[c] = Caja(panel_, x0 - 6, 101, 52, 57, 7);
             for (int d = 0; d < 6; d++) {
                 int col = d < 3 ? 0 : 1, row = d % 3;
-                lv_obj_t* dot = Caja(panel_, x0 + 4 + col * 20, 100 + row * 18, 14, 14,
+                lv_obj_t* dot = Caja(panel_, x0 + 4 + col * 20, 105 + row * 17, 14, 14,
                                      LV_RADIUS_CIRCLE);
                 lv_obj_set_style_border_width(dot, 2, 0);
                 dots_[c * 6 + d] = dot;
@@ -191,7 +207,27 @@ private:
         lv_obj_set_style_text_color(chip_icon_[3], lv_color_hex(t.max), 0);
         lv_obj_set_style_bg_color(divider_, lv_color_hex(t.line), 0);
         for (auto c : cells_) lv_obj_set_style_bg_color(c, lv_color_hex(t.card), 0);
+        for (auto l : cell_lbl_) lv_obj_set_style_text_color(l, lv_color_hex(t.mute), 0);
         for (int i = 0; i < 12; i++) PintarPunto(i);
+        PintarModo();
+    }
+
+    void PintarModo() {
+        const TemaPanel& t = kTemasPanel[tema_];
+        if (modo_ == 0) {
+            lv_obj_add_flag(modo_lbl_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(total_lbl_, LV_OBJ_FLAG_HIDDEN);
+            return;
+        }
+        static const char* textos[] = {"", "ESCR", "TEST", "FALLA"};
+        uint32_t fondo = modo_ == 1 ? t.on : (modo_ == 2 ? t.c0 : PANEL_COLOR_ALERTA);
+        uint32_t texto = modo_ == 3 ? 0xffffff : t.bg;
+        lv_label_set_text(modo_lbl_, textos[modo_ & 3]);
+        lv_obj_set_style_bg_color(modo_lbl_, lv_color_hex(fondo), 0);
+        lv_obj_set_style_text_color(modo_lbl_, lv_color_hex(texto), 0);
+        lv_obj_align(modo_lbl_, LV_ALIGN_TOP_RIGHT, -3, 3);
+        lv_obj_add_flag(total_lbl_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(modo_lbl_, LV_OBJ_FLAG_HIDDEN);
     }
 
 public:
@@ -255,7 +291,12 @@ public:
         char buf[24];
         DisplayLockGuard lock(this);
 
-        if (d.total_ok) snprintf(buf, sizeof(buf), "%.3f A", d.total_a);
+        if (d.modo != modo_) {
+            modo_ = d.modo;
+            PintarModo();
+        }
+        // Con la etiqueta de modo visible se usan 2 decimales para que quepa
+        if (d.total_ok) snprintf(buf, sizeof(buf), modo_ ? "%.2f A" : "%.3f A", d.total_a);
         else snprintf(buf, sizeof(buf), "-- A");
         lv_label_set_text(total_val_, buf);
 

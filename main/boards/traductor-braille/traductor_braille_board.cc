@@ -3,7 +3,8 @@
 // Etapa 2a: sensado de corriente con INA226 e INA219 (current_monitor.h).
 // Panel de sensores en pantalla: doble clic en BOOT o por voz (braille_display.h).
 // Temas del panel: oceano, terminal, lavanda (pulsacion larga en BOOT o por voz).
-// Las salidas del PCA9685 quedan deshabilitadas (OE en alto) en esta etapa.
+// Etapa 2b: salidas a solenoides por PCA9685 (~1526 Hz, 90 %), Modo Escritura
+// (cada pulsador DIn activa la salida C(n-1)), pruebas y protecciones.
 
 #include "wifi_board.h"
 #include "codecs/no_audio_codec.h"
@@ -15,6 +16,7 @@
 #include "led/single_led.h"
 #include "current_monitor.h"
 #include "braille_display.h"
+#include "pca9685.h"
 
 #include <esp_log.h>
 #include <esp_rom_sys.h>
@@ -29,6 +31,8 @@
 #include <vector>
 #include <cstdio>
 #include <mutex>
+#include <atomic>
+#include <cmath>
 
 #define TAG "TraductorBraille"
 
@@ -46,6 +50,17 @@ private:
     float temp_c_ = 0;
     bool teclas_[MUX_NUM_KEYS] = {};
 
+    // Salidas y modos
+    enum Modo { kModoNormal = 0, kModoEscritura = 1, kModoPrueba = 2, kModoFalla = 3 };
+    Pca9685 pca_;
+    std::atomic<int> modo_{kModoNormal};
+    std::mutex modo_mutex_;
+    std::string falla_motivo_;
+    uint16_t prueba_mascara_ = 0;     // salidas de la prueba simple
+    bool prueba_secuencia_ = false;   // recorrer C0..C11 uno por uno
+    TickType_t prueba_inicio_ = 0;
+    TickType_t prueba_fin_ = 0;
+
     // ---------- Seguridad: solenoides apagados desde el arranque ----------
     void InitializeSafeOutputs() {
         gpio_set_level(PCA9685_OE_PIN, 1);
@@ -57,6 +72,32 @@ private:
     }
 
     // ---------- Pantalla ----------
+    // El driver ST7789 no configura potencia, VCOM ni gamma del ST7735; sin esto
+    // los negros salen grises y los colores lavados. Valores del ST7735R/S.
+    void ConfigurarSt7735(esp_lcd_panel_io_handle_t io) {
+        struct Cmd { uint8_t cmd; uint8_t data[16]; uint8_t len; };
+        static const Cmd cmds[] = {
+            {0xB1, {0x01, 0x2C, 0x2D}, 3},                         // FRMCTR1
+            {0xB2, {0x01, 0x2C, 0x2D}, 3},                         // FRMCTR2
+            {0xB3, {0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D}, 6},       // FRMCTR3
+            {0xB4, {0x07}, 1},                                     // INVCTR (inversion de linea)
+            {0xC0, {0xA2, 0x02, 0x84}, 3},                         // PWCTR1
+            {0xC1, {0xC5}, 1},                                     // PWCTR2
+            {0xC2, {0x0A, 0x00}, 2},                               // PWCTR3
+            {0xC3, {0x8A, 0x2A}, 2},                               // PWCTR4
+            {0xC4, {0x8A, 0xEE}, 2},                               // PWCTR5
+            {0xC5, {0x0E}, 1},                                     // VMCTR1 (VCOM)
+            {0xE0, {0x02, 0x1C, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2D,
+                    0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10}, 16},  // gamma +
+            {0xE1, {0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D,
+                    0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10}, 16},  // gamma -
+            {0x13, {0}, 0},                                        // NORON
+        };
+        for (const auto& c : cmds) {
+            esp_lcd_panel_io_tx_param(io, c.cmd, c.len ? c.data : nullptr, c.len);
+        }
+    }
+
     void InitializeSpi() {
         spi_bus_config_t buscfg = {};
         buscfg.mosi_io_num = DISPLAY_MOSI_PIN;
@@ -91,6 +132,9 @@ private:
 
         esp_lcd_panel_reset(panel);
         esp_lcd_panel_init(panel);
+#if DISPLAY_ST7735_INIT
+        ConfigurarSt7735(panel_io);
+#endif
         esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR);
         esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
@@ -114,6 +158,13 @@ private:
             display_->SetPanelVisible(!display_->PanelVisible());
             if (display_->PanelVisible()) display_->Actualizar(DatosPanel());
         });
+        // Triple clic: activar o desactivar el Modo Escritura
+        boot_button_.OnMultipleClick([this]() {
+            bool activar = modo_ != kModoEscritura;
+            CambiarModo(activar ? kModoEscritura : kModoNormal);
+            display_->SetPanelVisible(true);
+            display_->Actualizar(DatosPanel());
+        }, 3);
         // Pulsacion larga con el panel visible: cambiar de tema
         boot_button_.OnLongPress([this]() {
             if (display_->PanelVisible()) {
@@ -122,18 +173,109 @@ private:
         });
     }
 
-    // ---------- Tarea de sensores y panel en pantalla ----------
-    void LeerEntradas() {
+    // ---------- Salidas: habilitar, apagar y fallas ----------
+    void HabilitarSalidas(bool habilitar) {
+        gpio_set_level(PCA9685_OE_PIN, habilitar ? 0 : 1);   // OE activo en bajo
+    }
+
+    void Falla(const std::string& motivo) {
+        {
+            std::lock_guard<std::mutex> lock(modo_mutex_);
+            if (modo_ == kModoFalla) return;
+            falla_motivo_ = motivo;
+            modo_ = kModoFalla;
+        }
+        HabilitarSalidas(false);
+        pca_.ApagarTodo();
+        ESP_LOGE(TAG, "FALLA: %s. Salidas apagadas.", motivo.c_str());
+    }
+
+    // Cambia de modo apagando todo primero. Salir de una falla exige pedir un modo de nuevo.
+    bool CambiarModo(int nuevo) {
+        if (!pca_.Listo()) return false;
+        std::lock_guard<std::mutex> lock(modo_mutex_);
+        pca_.ApagarTodo();
+        falla_motivo_.clear();
+        modo_ = nuevo;
+        HabilitarSalidas(true);
+        return true;
+    }
+
+    void IniciarPrueba(uint16_t mascara, bool secuencia, int segundos) {
+        std::lock_guard<std::mutex> lock(modo_mutex_);
+        prueba_mascara_ = mascara;
+        prueba_secuencia_ = secuencia;
+        prueba_inicio_ = xTaskGetTickCount();
+        prueba_fin_ = prueba_inicio_ + (secuencia
+            ? pdMS_TO_TICKS(SECUENCIA_PASO_MS * 12)
+            : pdMS_TO_TICKS(segundos * 1000));
+    }
+
+    // ---------- Tarea de entradas/salidas (cada IO_PERIODO_MS) ----------
+    void LeerTeclasCrudas(bool out[MUX_NUM_KEYS]) {
+        std::lock_guard<std::mutex> lock(hw_mutex_);
+        for (int ch = 0; ch < MUX_NUM_KEYS; ch++) out[ch] = ReadKey(ch);
+    }
+
+    void LeerTemperatura() {
         float t = 0;
-        bool teclas[MUX_NUM_KEYS];
         std::lock_guard<std::mutex> lock(hw_mutex_);
         bool ok = ReadMax6675(t);
-        for (int ch = 0; ch < MUX_NUM_KEYS; ch++) {
-            teclas[ch] = ReadKey(ch);
-        }
         temp_ok_ = ok;
         if (ok) temp_c_ = t;
-        for (int ch = 0; ch < MUX_NUM_KEYS; ch++) teclas_[ch] = teclas[ch];
+    }
+
+    void RevisarProtecciones() {
+        LecturaSensor sol, tot;
+        corriente_.Snapshot(sol, tot);
+        char buf[64];
+        if (tot.ok && std::fabs(tot.corriente_a) > LIMITE_CORRIENTE_TOTAL_A) {
+            snprintf(buf, sizeof(buf), "sobrecorriente total %.2f A", tot.corriente_a);
+            Falla(buf);
+        } else if (sol.ok && std::fabs(sol.corriente_a) > LIMITE_CORRIENTE_C0_A) {
+            snprintf(buf, sizeof(buf), "sobrecorriente en C0 %.2f A", sol.corriente_a);
+            Falla(buf);
+        } else if (temp_ok_ && temp_c_ > LIMITE_TEMPERATURA_C) {
+            snprintf(buf, sizeof(buf), "temperatura alta %.1f C", temp_c_);
+            Falla(buf);
+        }
+    }
+
+    uint16_t MascaraTeclas() {
+        uint16_t m = 0;
+        std::lock_guard<std::mutex> lock(hw_mutex_);
+        for (int ch = 0; ch < MUX_NUM_KEYS && ch < 12; ch++) {
+            if (teclas_[ch]) m |= (1 << ch);
+        }
+        return m;
+    }
+
+    void ControlarSalidas() {
+        if (!pca_.Listo()) return;
+        uint16_t deseada = 0;
+        int modo = modo_;
+        if (modo == kModoFalla) {
+            return;   // ya se apago todo en Falla()
+        } else if (modo == kModoEscritura) {
+            deseada = MascaraTeclas();
+        } else if (modo == kModoPrueba) {
+            TickType_t ahora = xTaskGetTickCount();
+            std::lock_guard<std::mutex> lock(modo_mutex_);
+            if (ahora >= prueba_fin_) {
+                modo_ = kModoNormal;
+                deseada = 0;
+            } else if (prueba_secuencia_) {
+                int paso = (ahora - prueba_inicio_) / pdMS_TO_TICKS(SECUENCIA_PASO_MS);
+                deseada = (paso < 12) ? (1 << paso) : 0;
+            } else {
+                deseada = prueba_mascara_;
+            }
+        }
+        if (deseada != pca_.Estado()) {
+            if (!pca_.SetSalidas(deseada)) {
+                Falla("error de comunicacion I2C con el PCA9685");
+            }
+        }
     }
 
     PanelDatos DatosPanel() {
@@ -146,27 +288,63 @@ private:
         d.max_a = tot.max_corriente_a;
         d.c0_ok = sol.ok;
         d.c0_a = sol.corriente_a;
+        d.modo = modo_;
+        uint16_t salidas = pca_.Estado();
         std::lock_guard<std::mutex> lock(hw_mutex_);
         d.temp_ok = temp_ok_;
         d.temp_c = temp_c_;
-        for (int i = 0; i < MUX_NUM_KEYS && i < 12; i++) d.teclas[i] = teclas_[i];
+        for (int i = 0; i < MUX_NUM_KEYS && i < 12; i++) {
+            d.teclas[i] = teclas_[i] || ((salidas >> i) & 1);
+        }
         return d;
     }
 
-    void SensoresLoop() {
+    void IoLoop() {
+        bool previa[MUX_NUM_KEYS] = {};
+        bool cruda[MUX_NUM_KEYS];
+        int ciclo = 0;
         while (true) {
-            LeerEntradas();
-            if (display_ != nullptr && display_->PanelVisible()) {
+            // Teclado con antirrebote: un cambio se acepta si se repite en dos lecturas seguidas
+            LeerTeclasCrudas(cruda);
+            {
+                std::lock_guard<std::mutex> lock(hw_mutex_);
+                for (int i = 0; i < MUX_NUM_KEYS; i++) {
+                    if (cruda[i] == previa[i]) teclas_[i] = cruda[i];
+                    previa[i] = cruda[i];
+                }
+            }
+            if (ciclo % (500 / IO_PERIODO_MS) == 0) LeerTemperatura();   // MAX6675 necesita >= 220 ms
+            RevisarProtecciones();
+            ControlarSalidas();
+            if (ciclo % (240 / IO_PERIODO_MS) == 0 && display_ != nullptr && display_->PanelVisible()) {
                 display_->Actualizar(DatosPanel());
             }
-            vTaskDelay(pdMS_TO_TICKS(500));
+            ciclo++;
+            vTaskDelay(pdMS_TO_TICKS(IO_PERIODO_MS));
         }
     }
 
-    void StartSensoresTask() {
+    void StartIoTask() {
         xTaskCreate([](void* arg) {
-            static_cast<TraductorBrailleBoard*>(arg)->SensoresLoop();
-        }, "sensores", 4096, this, 2, nullptr);
+            static_cast<TraductorBrailleBoard*>(arg)->IoLoop();
+        }, "braille_io", 4096, this, 4, nullptr);
+    }
+
+    void InitializeSalidas() {
+        if (!I2cHas(PCA9685_I2C_ADDR) || !pca_.Init(i2c_bus_, PCA9685_I2C_ADDR)) {
+            ESP_LOGE(TAG, "PCA9685 no disponible: salidas deshabilitadas");
+            return;
+        }
+        HabilitarSalidas(true);   // todas las salidas ya estan en 0
+    }
+
+    const char* NombreModo() {
+        switch ((int)modo_) {
+            case kModoEscritura: return "escritura";
+            case kModoPrueba: return "prueba";
+            case kModoFalla: return "falla";
+            default: return "normal";
+        }
     }
 
     // ---------- Bus I2C ----------
@@ -346,6 +524,79 @@ private:
                 return true;
             });
 
+        mcp.AddTool("self.braille.modo_escritura",
+            "Activa o desactiva el Modo Escritura del traductor Braille: el sistema lee los 12 "
+            "pulsadores y activa el solenoide correspondiente mientras el pulsador este oprimido "
+            "(DI1 activa C0 ... DI12 activa C11).",
+            PropertyList({Property("activar", kPropertyTypeBoolean)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                bool activar = properties["activar"].value<bool>();
+                if (!CambiarModo(activar ? kModoEscritura : kModoNormal)) {
+                    return std::string("{\"error\":\"PCA9685 no disponible\"}");
+                }
+                if (activar) {
+                    display_->SetPanelVisible(true);
+                    display_->Actualizar(DatosPanel());
+                }
+                return std::string("{\"modo\":\"") + NombreModo() + "\"}";
+            });
+
+        mcp.AddTool("self.braille.probar_solenoide",
+            "Prueba un solenoide del traductor Braille: activa la salida indicada (1 a 12, que "
+            "corresponden a C0..C11) durante unos segundos y luego la apaga.",
+            PropertyList({Property("numero", kPropertyTypeInteger, 1, 12),
+                          Property("segundos", kPropertyTypeInteger, 1, 1, PRUEBA_MAX_SEGUNDOS)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                int n = properties["numero"].value<int>();
+                int seg = properties["segundos"].value<int>();
+                if (!CambiarModo(kModoPrueba)) {
+                    return std::string("{\"error\":\"PCA9685 no disponible\"}");
+                }
+                IniciarPrueba(1 << (n - 1), false, seg);
+                display_->SetPanelVisible(true);
+                return std::string("{\"probando\":\"C") + std::to_string(n - 1) +
+                       "\",\"segundos\":" + std::to_string(seg) + "}";
+            });
+
+        mcp.AddTool("self.braille.probar_secuencia",
+            "Prueba los 12 solenoides uno por uno, en orden (C0 a C11), medio segundo cada uno.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                if (!CambiarModo(kModoPrueba)) {
+                    return std::string("{\"error\":\"PCA9685 no disponible\"}");
+                }
+                IniciarPrueba(0, true, 0);
+                display_->SetPanelVisible(true);
+                return std::string("{\"probando\":\"secuencia C0 a C11\"}");
+            });
+
+        mcp.AddTool("self.braille.apagar_solenoides",
+            "Apaga todos los solenoides y sale del Modo Escritura o de cualquier prueba.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                CambiarModo(kModoNormal);
+                return true;
+            });
+
+        mcp.AddTool("self.braille.estado_salidas",
+            "Dice el modo actual del traductor (normal, escritura, prueba o falla), que solenoides "
+            "estan activos y, si hubo una falla, el motivo.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                uint16_t m = pca_.Estado();
+                std::string activos;
+                for (int i = 0; i < 12; i++) {
+                    if ((m >> i) & 1) {
+                        if (!activos.empty()) activos += ",";
+                        activos += "\"C" + std::to_string(i) + "\"";
+                    }
+                }
+                std::string falla;
+                {
+                    std::lock_guard<std::mutex> lock(modo_mutex_);
+                    falla = falla_motivo_;
+                }
+                return std::string("{\"modo\":\"") + NombreModo() + "\",\"activos\":[" +
+                       activos + "],\"falla\":\"" + falla + "\"}";
+            });
+
         mcp.AddTool("self.braille.tema_pantalla",
             "Cambia el tema de color del panel de sensores. Temas: 'oceano' (azul y aguamarina), "
             "'terminal' (negro y verde fosforo) y 'lavanda' (claro, fondo lila).",
@@ -397,10 +648,11 @@ public:
         InitializeI2c();
         ScanI2c();
         corriente_.Start(i2c_bus_);
+        InitializeSalidas();
         InitializeMux();
         InitializeMax6675();
         InitializeTools();
-        StartSensoresTask();
+        StartIoTask();
         if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
             GetBacklight()->RestoreBrightness();
         }

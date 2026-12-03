@@ -41,6 +41,7 @@
 #define DISPLAY_OFFSET_Y  0
 #define DISPLAY_BACKLIGHT_OUTPUT_INVERT false
 #define DISPLAY_SPI_MODE 0
+#define DISPLAY_ST7735_INIT 1   // enviar potencia/VCOM/gamma propios del ST7735
 #else
 #error "Traductor Braille: selecciona la pantalla ST7735 128*160 (CONFIG_LCD_ST7735_128X160)"
 #endif
@@ -68,6 +69,23 @@
 #define INA226_FACTOR_CORRECCION 1.000f
 #define INA219_FACTOR_CORRECCION 1.000f
 #define CORRIENTE_PERIODO_MS     100     // cada cuanto se leen los sensores
+
+// ---------------- PWM de los solenoides (PCA9685) ----------------
+// f = 25 MHz / (4096 * (PRESCALER + 1)); el minimo permitido es 3 -> ~1526 Hz
+#define PCA9685_PRESCALER       3
+#define PCA9685_CICLO_UTIL_PCT  90
+#define PCA9685_CUENTAS_ON      (4096 * PCA9685_CICLO_UTIL_PCT / 100)
+#define PCA9685_DESFASE         (4096 / 12)   // desfase entre canales
+
+// Protecciones: si se superan, se apagan todas las salidas (OE en alto)
+#define LIMITE_CORRIENTE_TOTAL_A  5.0f
+#define LIMITE_CORRIENTE_C0_A     0.80f
+#define LIMITE_TEMPERATURA_C      70.0f
+
+// Modo Escritura y pruebas
+#define IO_PERIODO_MS             20      // lectura del teclado y control de salidas
+#define PRUEBA_MAX_SEGUNDOS       5
+#define SECUENCIA_PASO_MS         500     // tiempo por solenoide en la prueba en secuencia
 
 // ---------------- Multiplexor 74HC4067 (teclado) ----------------
 #define MUX_S0_PIN              GPIO_NUM_14
