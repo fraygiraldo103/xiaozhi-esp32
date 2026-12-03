@@ -1,5 +1,7 @@
 // Traductor Braille FryIA - placa propia basada en bread-compact-wifi-lcd.
 // Etapa 1: pantalla, audio, bus I2C con escaneo, MAX6675 y teclado por 74HC4067.
+// Etapa 2a: sensado de corriente con INA226 e INA219 (current_monitor.h).
+// Panel de sensores en pantalla: doble clic en BOOT o por voz (braille_display.h).
 // Las salidas del PCA9685 quedan deshabilitadas (OE en alto) en esta etapa.
 
 #include "wifi_board.h"
@@ -10,6 +12,8 @@
 #include "config.h"
 #include "mcp_server.h"
 #include "led/single_led.h"
+#include "current_monitor.h"
+#include "braille_display.h"
 
 #include <esp_log.h>
 #include <esp_rom_sys.h>
@@ -23,15 +27,23 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include <mutex>
 
 #define TAG "TraductorBraille"
 
 class TraductorBrailleBoard : public WifiBoard {
 private:
     Button boot_button_;
-    LcdDisplay* display_ = nullptr;
+    BrailleDisplay* display_ = nullptr;
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     std::vector<uint8_t> i2c_found_;
+    CurrentMonitor corriente_;
+
+    // Lecturas en cache (las actualiza la tarea de sensores cada 500 ms)
+    std::mutex hw_mutex_;          // protege el multiplexor y el MAX6675
+    bool temp_ok_ = false;
+    float temp_c_ = 0;
+    bool teclas_[MUX_NUM_KEYS] = {};
 
     // ---------- Seguridad: solenoides apagados desde el arranque ----------
     void InitializeSafeOutputs() {
@@ -82,7 +94,7 @@ private:
         esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
 
-        display_ = new SpiLcdDisplay(panel_io, panel,
+        display_ = new BrailleDisplay(panel_io, panel,
             DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
             DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
@@ -96,6 +108,72 @@ private:
             }
             app.ToggleChatState();
         });
+        // Doble clic: mostrar u ocultar el panel de sensores
+        boot_button_.OnDoubleClick([this]() {
+            display_->SetPanelVisible(!display_->PanelVisible());
+        });
+    }
+
+    // ---------- Tarea de sensores y panel en pantalla ----------
+    void LeerEntradas() {
+        float t = 0;
+        bool teclas[MUX_NUM_KEYS];
+        std::lock_guard<std::mutex> lock(hw_mutex_);
+        bool ok = ReadMax6675(t);
+        for (int ch = 0; ch < MUX_NUM_KEYS; ch++) {
+            teclas[ch] = ReadKey(ch);
+        }
+        temp_ok_ = ok;
+        if (ok) temp_c_ = t;
+        for (int ch = 0; ch < MUX_NUM_KEYS; ch++) teclas_[ch] = teclas[ch];
+    }
+
+    std::string TextoPanel() {
+        LecturaSensor sol, tot;
+        corriente_.Snapshot(sol, tot);
+        char buf[384];
+        char fila1[8], fila2[8];
+        {
+            std::lock_guard<std::mutex> lock(hw_mutex_);
+            for (int i = 0; i < 6; i++) {
+                fila1[i] = teclas_[i] ? 'X' : '.';
+                fila2[i] = teclas_[i + 6] ? 'X' : '.';
+            }
+        }
+        fila1[6] = fila2[6] = 0;
+        char temp[32];
+        if (temp_ok_) snprintf(temp, sizeof(temp), "%.1f C", temp_c_);
+        else snprintf(temp, sizeof(temp), "sin TC");
+        snprintf(buf, sizeof(buf),
+            "I tot %.3f A\n"
+            "V bus %.2f V\n"
+            "Max   %.3f A\n"
+            "I C0  %.3f A\n"
+            "Temp  %s\n"
+            "1-6   %s\n"
+            "7-12  %s",
+            tot.ok ? tot.corriente_a : 0.0f,
+            tot.ok ? tot.voltaje_bus_v : 0.0f,
+            tot.max_corriente_a,
+            sol.ok ? sol.corriente_a : 0.0f,
+            temp, fila1, fila2);
+        return std::string(buf);
+    }
+
+    void SensoresLoop() {
+        while (true) {
+            LeerEntradas();
+            if (display_ != nullptr && display_->PanelVisible()) {
+                display_->SetPanelText(TextoPanel());
+            }
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+    }
+
+    void StartSensoresTask() {
+        xTaskCreate([](void* arg) {
+            static_cast<TraductorBrailleBoard*>(arg)->SensoresLoop();
+        }, "sensores", 4096, this, 2, nullptr);
     }
 
     // ---------- Bus I2C ----------
@@ -207,6 +285,18 @@ private:
         return true;
     }
 
+    static std::string LecturaJson(const LecturaSensor& l) {
+        if (!l.presente) return "{\"estado\":\"sensor no encontrado\"}";
+        if (!l.ok) return "{\"estado\":\"error de lectura I2C\"}";
+        char buf[384];
+        snprintf(buf, sizeof(buf),
+            "{\"corriente_a\":%.3f,\"voltaje_bus_v\":%.2f,\"potencia_w\":%.2f,"
+            "\"voltaje_shunt_mv\":%.3f,\"max_corriente_a\":%.3f,\"desborde\":%s}",
+            l.corriente_a, l.voltaje_bus_v, l.potencia_w, l.voltaje_shunt_mv,
+            l.max_corriente_a, l.desborde ? "true" : "false");
+        return std::string(buf);
+    }
+
     // ---------- Herramientas para el agente ----------
     void InitializeTools() {
         auto& mcp = McpServer::GetInstance();
@@ -234,15 +324,44 @@ private:
                 return json;
             });
 
+        mcp.AddTool("self.braille.leer_corriente",
+            "Lee los sensores de corriente del traductor Braille: la corriente total del bus de 12 V "
+            "de los solenoides (INA219) y la del solenoide C0 (INA226). Da corriente en amperios, "
+            "voltaje, potencia y el maximo registrado desde el ultimo reinicio.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                LecturaSensor sol, tot;
+                corriente_.Snapshot(sol, tot);
+                return "{\"total_INA219\":" + LecturaJson(tot) +
+                       ",\"solenoide_C0_INA226\":" + LecturaJson(sol) + "}";
+            });
+
+        mcp.AddTool("self.braille.reiniciar_maximos_corriente",
+            "Pone en cero los maximos de corriente registrados por los dos sensores.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                corriente_.ReiniciarMaximos();
+                return true;
+            });
+
+        mcp.AddTool("self.braille.pantalla_sensores",
+            "Muestra u oculta en la pantalla el panel de sensores del traductor Braille "
+            "(corriente, voltaje, temperatura y estado de los 12 pulsadores).",
+            PropertyList({Property("mostrar", kPropertyTypeBoolean)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                bool mostrar = properties["mostrar"].value<bool>();
+                display_->SetPanelVisible(mostrar);
+                if (mostrar) display_->SetPanelText(TextoPanel());
+                return true;
+            });
+
         mcp.AddTool("self.braille.temperatura_solenoide",
             "Lee la temperatura del solenoide con el termopar tipo K (MAX6675), en grados Celsius.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue {
-                float c = 0;
-                if (!ReadMax6675(c)) {
+                std::lock_guard<std::mutex> lock(hw_mutex_);
+                if (!temp_ok_) {
                     return std::string("{\"error\":\"termopar desconectado\"}");
                 }
                 char buf[48];
-                snprintf(buf, sizeof(buf), "{\"temperatura_c\":%.2f}", c);
+                snprintf(buf, sizeof(buf), "{\"temperatura_c\":%.2f}", temp_c_);
                 return std::string(buf);
             });
 
@@ -251,8 +370,9 @@ private:
             PropertyList(), [this](const PropertyList&) -> ReturnValue {
                 std::string json = "{\"oprimidos\":[";
                 bool first = true;
+                std::lock_guard<std::mutex> lock(hw_mutex_);
                 for (int ch = 0; ch < MUX_NUM_KEYS; ch++) {
-                    if (ReadKey(ch)) {
+                    if (teclas_[ch]) {
                         if (!first) json += ",";
                         json += "\"DI" + std::to_string(ch + 1) + "\"";
                         first = false;
@@ -271,9 +391,11 @@ public:
         InitializeButtons();
         InitializeI2c();
         ScanI2c();
+        corriente_.Start(i2c_bus_);
         InitializeMux();
         InitializeMax6675();
         InitializeTools();
+        StartSensoresTask();
         if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
             GetBacklight()->RestoreBrightness();
         }

@@ -63,6 +63,12 @@
 #define INA226_SHUNT_OHMS       0.100f  // R100 del modulo
 #define INA219_SHUNT_OHMS       0.050f  // dos 0,1 Ohm en paralelo (R100 retirada)
 
+// Factores de correccion: medir una corriente conocida con el multimetro y
+// poner factor = corriente_multimetro / corriente_que_reporta_el_sensor
+#define INA226_FACTOR_CORRECCION 1.000f
+#define INA219_FACTOR_CORRECCION 1.000f
+#define CORRIENTE_PERIODO_MS     100     // cada cuanto se leen los sensores
+
 // ---------------- Multiplexor 74HC4067 (teclado) ----------------
 #define MUX_S0_PIN              GPIO_NUM_14
 #define MUX_S1_PIN              GPIO_NUM_13
