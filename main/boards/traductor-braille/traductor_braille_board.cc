@@ -2,6 +2,7 @@
 // Etapa 1: pantalla, audio, bus I2C con escaneo, MAX6675 y teclado por 74HC4067.
 // Etapa 2a: sensado de corriente con INA226 e INA219 (current_monitor.h).
 // Panel de sensores en pantalla: doble clic en BOOT o por voz (braille_display.h).
+// Temas del panel: oceano, terminal, lavanda (pulsacion larga en BOOT o por voz).
 // Las salidas del PCA9685 quedan deshabilitadas (OE en alto) en esta etapa.
 
 #include "wifi_board.h"
@@ -111,6 +112,13 @@ private:
         // Doble clic: mostrar u ocultar el panel de sensores
         boot_button_.OnDoubleClick([this]() {
             display_->SetPanelVisible(!display_->PanelVisible());
+            if (display_->PanelVisible()) display_->Actualizar(DatosPanel());
+        });
+        // Pulsacion larga con el panel visible: cambiar de tema
+        boot_button_.OnLongPress([this]() {
+            if (display_->PanelVisible()) {
+                display_->SiguienteTema();
+            }
         });
     }
 
@@ -128,43 +136,28 @@ private:
         for (int ch = 0; ch < MUX_NUM_KEYS; ch++) teclas_[ch] = teclas[ch];
     }
 
-    std::string TextoPanel() {
+    PanelDatos DatosPanel() {
         LecturaSensor sol, tot;
         corriente_.Snapshot(sol, tot);
-        char buf[384];
-        char fila1[8], fila2[8];
-        {
-            std::lock_guard<std::mutex> lock(hw_mutex_);
-            for (int i = 0; i < 6; i++) {
-                fila1[i] = teclas_[i] ? 'X' : '.';
-                fila2[i] = teclas_[i + 6] ? 'X' : '.';
-            }
-        }
-        fila1[6] = fila2[6] = 0;
-        char temp[32];
-        if (temp_ok_) snprintf(temp, sizeof(temp), "%.1f C", temp_c_);
-        else snprintf(temp, sizeof(temp), "sin TC");
-        snprintf(buf, sizeof(buf),
-            "I tot %.3f A\n"
-            "V bus %.2f V\n"
-            "Max   %.3f A\n"
-            "I C0  %.3f A\n"
-            "Temp  %s\n"
-            "1-6   %s\n"
-            "7-12  %s",
-            tot.ok ? tot.corriente_a : 0.0f,
-            tot.ok ? tot.voltaje_bus_v : 0.0f,
-            tot.max_corriente_a,
-            sol.ok ? sol.corriente_a : 0.0f,
-            temp, fila1, fila2);
-        return std::string(buf);
+        PanelDatos d;
+        d.total_ok = tot.ok;
+        d.total_a = tot.corriente_a;
+        d.vbus_v = tot.voltaje_bus_v;
+        d.max_a = tot.max_corriente_a;
+        d.c0_ok = sol.ok;
+        d.c0_a = sol.corriente_a;
+        std::lock_guard<std::mutex> lock(hw_mutex_);
+        d.temp_ok = temp_ok_;
+        d.temp_c = temp_c_;
+        for (int i = 0; i < MUX_NUM_KEYS && i < 12; i++) d.teclas[i] = teclas_[i];
+        return d;
     }
 
     void SensoresLoop() {
         while (true) {
             LeerEntradas();
             if (display_ != nullptr && display_->PanelVisible()) {
-                display_->SetPanelText(TextoPanel());
+                display_->Actualizar(DatosPanel());
             }
             vTaskDelay(pdMS_TO_TICKS(500));
         }
@@ -349,8 +342,20 @@ private:
             [this](const PropertyList& properties) -> ReturnValue {
                 bool mostrar = properties["mostrar"].value<bool>();
                 display_->SetPanelVisible(mostrar);
-                if (mostrar) display_->SetPanelText(TextoPanel());
+                if (mostrar) display_->Actualizar(DatosPanel());
                 return true;
+            });
+
+        mcp.AddTool("self.braille.tema_pantalla",
+            "Cambia el tema de color del panel de sensores. Temas: 'oceano' (azul y aguamarina), "
+            "'terminal' (negro y verde fosforo) y 'lavanda' (claro, fondo lila).",
+            PropertyList({Property("tema", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                std::string tema = properties["tema"].value<std::string>();
+                if (!display_->SetTema(tema)) {
+                    return std::string("{\"error\":\"tema desconocido; usa oceano, terminal o lavanda\"}");
+                }
+                return std::string("{\"tema\":\"") + display_->TemaActual() + "\"}";
             });
 
         mcp.AddTool("self.braille.temperatura_solenoide",
