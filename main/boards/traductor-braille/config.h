@@ -86,6 +86,8 @@
 #define IO_PERIODO_MS             20      // lectura del teclado y control de salidas
 #define PRUEBA_MAX_SEGUNDOS       5
 #define SECUENCIA_PASO_MS         500     // tiempo por solenoide en la prueba en secuencia
+#define ESCRITURA_MANTENER_MS     1500    // tiempo que la celda de salida muestra el caracter reconocido
+#define ESCRITURA_TEXTO_MAX       120     // bytes de texto escrito que se guardan
 
 // ---------------- Multiplexor 74HC4067 (teclado) ----------------
 #define MUX_S0_PIN              GPIO_NUM_14
@@ -94,6 +96,15 @@
 #define MUX_S3_PIN              GPIO_NUM_11
 #define MUX_SIG_PIN             GPIO_NUM_10
 #define MUX_NUM_KEYS            12      // C0..C11 = DI1..DI12, activo en bajo
+
+// Teclas de funcion en los canales libres del multiplexor (mismo cableado que las demas:
+// pulsador momentaneo a GND y 10 kOhm a 3,3 V). Poner en 1 solo cuando esten cableadas:
+// hoy C12..C15 estan a GND y se leerian como oprimidas todo el tiempo.
+#define TECLAS_FUNCION          0
+#define MUX_CANAL_ESPACIO       12      // C12: espacio
+#define MUX_CANAL_BORRAR        13      // C13: borrar el ultimo caracter
+#define MUX_CANAL_LEER          14      // C14: leer el texto (pendiente)
+#define MUX_CANAL_SALIR         15      // C15: salir del Modo Escritura
 
 // ---------------- Termopar MAX6675 (SPI por software) ----------------
 #define MAX6675_SO_PIN          GPIO_NUM_9

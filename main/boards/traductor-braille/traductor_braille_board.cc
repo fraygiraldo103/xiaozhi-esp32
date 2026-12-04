@@ -5,6 +5,10 @@
 // Temas del panel: oceano, terminal, lavanda (pulsacion larga en BOOT o por voz).
 // Etapa 2b: salidas a solenoides por PCA9685 (~1526 Hz, 90 %), Modo Escritura
 // (cada pulsador DIn activa la salida C(n-1)), pruebas y protecciones.
+// Etapa 3: Modo Escritura con traduccion Braille letra a letra (braille_es.h):
+// cada celda (teclas 1-6 y 7-12) es un caracter; se reconoce al soltar las teclas.
+// Pantallas propias: Variables (doble clic) y Escritura (triple clic / modo escritura).
+// Teclas de funcion opcionales en C12..C15 del multiplexor (TECLAS_FUNCION en config.h).
 
 #include "wifi_board.h"
 #include "codecs/no_audio_codec.h"
@@ -17,6 +21,7 @@
 #include "current_monitor.h"
 #include "braille_display.h"
 #include "pca9685.h"
+#include "braille_es.h"
 
 #include <esp_log.h>
 #include <esp_rom_sys.h>
@@ -60,6 +65,16 @@ private:
     bool prueba_secuencia_ = false;   // recorrer C0..C11 uno por uno
     TickType_t prueba_inicio_ = 0;
     TickType_t prueba_fin_ = 0;
+
+    // Modo Escritura: estado de cada celda y texto escrito
+    TraductorBraille traductor_;
+    uint8_t celda_acum_[2] = {};        // puntos oprimidos desde que se toco la celda
+    bool celda_activa_[2] = {};
+    uint8_t celda_mostrar_[2] = {};     // ultimo caracter reconocido en la celda
+    TickType_t celda_hasta_[2] = {};
+    std::string celda_letra_[2];        // caracter que muestra cada celda de lectura
+    std::mutex texto_mutex_;
+    std::string texto_;
 
     // ---------- Seguridad: solenoides apagados desde el arranque ----------
     void InitializeSafeOutputs() {
@@ -154,16 +169,18 @@ private:
             app.ToggleChatState();
         });
         // Doble clic: mostrar u ocultar el panel de sensores
+        // Doble clic: mostrar u ocultar la pantalla de Variables
         boot_button_.OnDoubleClick([this]() {
-            display_->SetPanelVisible(!display_->PanelVisible());
-            if (display_->PanelVisible()) display_->Actualizar(DatosPanel());
+            if (display_->Pantalla() == kPantallaVariables) {
+                display_->SetPantalla(modo_ == kModoEscritura ? kPantallaEscritura : kPantallaNinguna);
+            } else {
+                display_->SetPantalla(kPantallaVariables);
+            }
         });
         // Triple clic: activar o desactivar el Modo Escritura
         boot_button_.OnMultipleClick([this]() {
             bool activar = modo_ != kModoEscritura;
             CambiarModo(activar ? kModoEscritura : kModoNormal);
-            display_->SetPanelVisible(true);
-            display_->Actualizar(DatosPanel());
         }, 3);
         // Pulsacion larga con el panel visible: cambiar de tema
         boot_button_.OnLongPress([this]() {
@@ -196,6 +213,15 @@ private:
         std::lock_guard<std::mutex> lock(modo_mutex_);
         pca_.ApagarTodo();
         falla_motivo_.clear();
+        if (nuevo == kModoEscritura) {
+            traductor_.Reiniciar();
+            for (int c = 0; c < 2; c++) {
+                celda_acum_[c] = 0;
+                celda_activa_[c] = false;
+                celda_mostrar_[c] = 0;
+                celda_hasta_[c] = 0;
+            }
+        }
         modo_ = nuevo;
         HabilitarSalidas(true);
         return true;
@@ -250,6 +276,78 @@ private:
         return m;
     }
 
+    // ---------- Modo Escritura ----------
+    // Mientras se oprimen teclas, la celda de salida copia los puntos (vista previa).
+    // Al soltar todas las teclas de una celda se reconoce el caracter, se agrega
+    // al texto y la celda lo muestra durante ESCRITURA_MANTENER_MS.
+    uint16_t Escritura() {
+        uint16_t teclas = MascaraTeclas();
+        TickType_t ahora = xTaskGetTickCount();
+        uint16_t salida = 0;
+        for (int c = 0; c < 2; c++) {
+            uint8_t m = (teclas >> (6 * c)) & 0x3F;
+            uint8_t s = 0;
+            if (m) {
+                celda_acum_[c] |= m;
+                celda_activa_[c] = true;
+                s = celda_acum_[c];
+            } else if (celda_activa_[c]) {
+                uint8_t puntos = celda_acum_[c];
+                celda_activa_[c] = false;
+                celda_acum_[c] = 0;
+                celda_letra_[c] = CaracterCompleto(c, puntos);
+                celda_mostrar_[c] = puntos;
+                celda_hasta_[c] = ahora + pdMS_TO_TICKS(ESCRITURA_MANTENER_MS);
+                s = puntos;
+            } else if ((int32_t)(celda_hasta_[c] - ahora) > 0) {
+                s = celda_mostrar_[c];
+            }
+            salida |= (uint16_t)s << (6 * c);
+        }
+        return salida;
+    }
+
+    // Devuelve lo que se muestra debajo de la celda de lectura
+    std::string CaracterCompleto(int celda, uint8_t puntos) {
+        ResultadoBraille r;
+        {
+            std::lock_guard<std::mutex> lock(texto_mutex_);
+            r = traductor_.Procesar(puntos);
+            if (!r.prefijo) {
+                texto_ += r.texto;
+                if (texto_.size() > ESCRITURA_TEXTO_MAX) {
+                    size_t i = texto_.size() - ESCRITURA_TEXTO_MAX;
+                    while (i < texto_.size() && ((uint8_t)texto_[i] & 0xC0) == 0x80) i++;
+                    texto_.erase(0, i);
+                }
+            }
+        }
+        ESP_LOGI(TAG, "Celda %d: puntos 0x%02X -> %s%s", celda + 1, puntos,
+                 r.prefijo ? "prefijo " : "", r.prefijo ? r.hablado.c_str() : r.texto.c_str());
+        if (!r.prefijo && r.reconocido) Anunciar(r.hablado);   // los prefijos no se dicen
+        return TraductorBraille::Mostrar(r, puntos);
+    }
+
+    void Espacio() {
+        std::lock_guard<std::mutex> lock(texto_mutex_);
+        texto_ += " ";
+        traductor_.Espacio();
+    }
+
+    void BorrarUltimo() {
+        std::lock_guard<std::mutex> lock(texto_mutex_);
+        while (!texto_.empty()) {
+            uint8_t c = (uint8_t)texto_.back();
+            texto_.pop_back();
+            if ((c & 0xC0) != 0x80) break;   // se quito el primer byte del caracter
+        }
+    }
+
+    // Pendiente: reproducir el audio del caracter (clips locales). Por ahora solo registro.
+    void Anunciar(const std::string& hablado) {
+        ESP_LOGI(TAG, "Decir: %s", hablado.c_str());
+    }
+
     void ControlarSalidas() {
         if (!pca_.Listo()) return;
         uint16_t deseada = 0;
@@ -257,7 +355,7 @@ private:
         if (modo == kModoFalla) {
             return;   // ya se apago todo en Falla()
         } else if (modo == kModoEscritura) {
-            deseada = MascaraTeclas();
+            deseada = Escritura();
         } else if (modo == kModoPrueba) {
             TickType_t ahora = xTaskGetTickCount();
             std::lock_guard<std::mutex> lock(modo_mutex_);
@@ -285,24 +383,78 @@ private:
         d.total_ok = tot.ok;
         d.total_a = tot.corriente_a;
         d.vbus_v = tot.voltaje_bus_v;
-        d.max_a = tot.max_corriente_a;
-        d.c0_ok = sol.ok;
-        d.c0_a = sol.corriente_a;
+        d.punto_ok = sol.ok;
+        d.punto_a = sol.corriente_a;
         d.modo = modo_;
+        uint16_t teclas = MascaraTeclas();
+        {
+            std::lock_guard<std::mutex> lock(hw_mutex_);
+            d.temp_ok = temp_ok_;
+            d.temp_c = temp_c_;
+        }
         uint16_t salidas = pca_.Estado();
-        std::lock_guard<std::mutex> lock(hw_mutex_);
-        d.temp_ok = temp_ok_;
-        d.temp_c = temp_c_;
-        for (int i = 0; i < MUX_NUM_KEYS && i < 12; i++) {
-            d.teclas[i] = teclas_[i] || ((salidas >> i) & 1);
+        TickType_t ahora = xTaskGetTickCount();
+        std::lock_guard<std::mutex> lock(texto_mutex_);
+        for (int c = 0; c < 2; c++) {
+            uint8_t ent = (d.modo == kModoEscritura && celda_activa_[c])
+                              ? celda_acum_[c] : (uint8_t)((teclas >> (6 * c)) & 0x3F);
+            uint8_t sal = (salidas >> (6 * c)) & 0x3F;
+            d.entrada[c] = ent;
+            d.salida[c] = sal;
+            if (ent) d.letra_entrada[c] = TraductorBraille::Mostrar(traductor_.Previsualizar(ent), ent);
+            if (sal) {
+                bool mostrando = d.modo == kModoEscritura && sal == celda_mostrar_[c] &&
+                                 (int32_t)(celda_hasta_[c] - ahora) > 0;
+                d.letra_salida[c] = mostrando ? celda_letra_[c]
+                                              : TraductorBraille::Mostrar(traductor_.Previsualizar(sal), sal);
+            }
         }
         return d;
+    }
+
+    // Teclas de funcion en los canales libres del multiplexor (C12..C15)
+    void LeerTeclasFuncion() {
+#if TECLAS_FUNCION
+        static bool previa[4] = {};
+        static bool estable[4] = {};
+        bool cruda[4];
+        {
+            std::lock_guard<std::mutex> lock(hw_mutex_);
+            for (int i = 0; i < 4; i++) cruda[i] = ReadKey(MUX_CANAL_ESPACIO + i);
+        }
+        for (int i = 0; i < 4; i++) {
+            bool antes = estable[i];
+            if (cruda[i] == previa[i]) estable[i] = cruda[i];
+            previa[i] = cruda[i];
+            if (estable[i] && !antes) {   // flanco: se acaba de oprimir
+                switch (i) {
+                    case 0: if (modo_ == kModoEscritura) Espacio(); break;
+                    case 1: if (modo_ == kModoEscritura) BorrarUltimo(); break;
+                    case 2: ESP_LOGI(TAG, "Tecla Leer: pendiente (por ahora, por voz)"); break;
+                    case 3: if (modo_ == kModoEscritura) CambiarModo(kModoNormal); break;
+                }
+            }
+        }
+#endif
+    }
+
+    // Cambia la pantalla cuando cambia el modo
+    void PantallaSegunModo(int anterior, int actual) {
+        if (display_ == nullptr || anterior == actual) return;
+        if (actual == kModoEscritura) {
+            display_->SetPantalla(kPantallaEscritura);
+        } else if (actual == kModoPrueba || actual == kModoFalla) {
+            display_->SetPantalla(kPantallaVariables);
+        } else if (anterior == kModoEscritura && display_->Pantalla() == kPantallaEscritura) {
+            display_->SetPantalla(kPantallaNinguna);
+        }
     }
 
     void IoLoop() {
         bool previa[MUX_NUM_KEYS] = {};
         bool cruda[MUX_NUM_KEYS];
         int ciclo = 0;
+        int modo_previo = modo_;
         while (true) {
             // Teclado con antirrebote: un cambio se acepta si se repite en dos lecturas seguidas
             LeerTeclasCrudas(cruda);
@@ -314,10 +466,16 @@ private:
                 }
             }
             if (ciclo % (500 / IO_PERIODO_MS) == 0) LeerTemperatura();   // MAX6675 necesita >= 220 ms
+            LeerTeclasFuncion();
             RevisarProtecciones();
             ControlarSalidas();
-            if (ciclo % (240 / IO_PERIODO_MS) == 0 && display_ != nullptr && display_->PanelVisible()) {
-                display_->Actualizar(DatosPanel());
+            int modo = modo_;
+            PantallaSegunModo(modo_previo, modo);
+            modo_previo = modo;
+            if (display_ != nullptr) {
+                int p = display_->Pantalla();
+                int cada = (p == kPantallaEscritura) ? (100 / IO_PERIODO_MS) : (240 / IO_PERIODO_MS);
+                if (p != kPantallaNinguna && ciclo % cada == 0) display_->Actualizar(DatosPanel());
             }
             ciclo++;
             vTaskDelay(pdMS_TO_TICKS(IO_PERIODO_MS));
@@ -496,14 +654,14 @@ private:
             });
 
         mcp.AddTool("self.braille.leer_corriente",
-            "Lee los sensores de corriente del traductor Braille: la corriente total del bus de 12 V "
-            "de los solenoides (INA219) y la del solenoide C0 (INA226). Da corriente en amperios, "
-            "voltaje, potencia y el maximo registrado desde el ultimo reinicio.",
+            "Lee los sensores de corriente del traductor Braille: la corriente total de todos los puntos "
+            "de lectura (INA219) y la de un solo punto, el punto 1 de la celda 1 (INA226). Da corriente en "
+            "amperios, voltaje, potencia y el maximo registrado desde el ultimo reinicio.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue {
                 LecturaSensor sol, tot;
                 corriente_.Snapshot(sol, tot);
-                return "{\"total_INA219\":" + LecturaJson(tot) +
-                       ",\"solenoide_C0_INA226\":" + LecturaJson(sol) + "}";
+                return "{\"total\":" + LecturaJson(tot) +
+                       ",\"un_punto\":" + LecturaJson(sol) + "}";
             });
 
         mcp.AddTool("self.braille.reiniciar_maximos_corriente",
@@ -513,79 +671,110 @@ private:
                 return true;
             });
 
-        mcp.AddTool("self.braille.pantalla_sensores",
-            "Muestra u oculta en la pantalla el panel de sensores del traductor Braille "
-            "(corriente, voltaje, temperatura y estado de los 12 pulsadores).",
+        mcp.AddTool("self.braille.mostrar_variables",
+            "Muestra u oculta en la pantalla las variables del traductor Braille: corriente total, "
+            "voltaje de la fuente, corriente de un punto y temperatura de los puntos.",
             PropertyList({Property("mostrar", kPropertyTypeBoolean)}),
             [this](const PropertyList& properties) -> ReturnValue {
                 bool mostrar = properties["mostrar"].value<bool>();
-                display_->SetPanelVisible(mostrar);
-                if (mostrar) display_->Actualizar(DatosPanel());
+                display_->SetPantalla(mostrar ? kPantallaVariables
+                                              : (modo_ == kModoEscritura ? kPantallaEscritura : kPantallaNinguna));
                 return true;
             });
 
         mcp.AddTool("self.braille.modo_escritura",
-            "Activa o desactiva el Modo Escritura del traductor Braille: el sistema lee los 12 "
-            "pulsadores y activa el solenoide correspondiente mientras el pulsador este oprimido "
-            "(DI1 activa C0 ... DI12 activa C11).",
+            "Activa o desactiva el Modo Escritura del traductor Braille. En este modo el usuario escribe "
+            "en Braille con las teclas (dos celdas de 6 puntos); cada caracter se reconoce al soltar las "
+            "teclas y los puntos de lectura lo muestran. Usalo tambien para 'salir del modo escritura'.",
             PropertyList({Property("activar", kPropertyTypeBoolean)}),
             [this](const PropertyList& properties) -> ReturnValue {
                 bool activar = properties["activar"].value<bool>();
                 if (!CambiarModo(activar ? kModoEscritura : kModoNormal)) {
-                    return std::string("{\"error\":\"PCA9685 no disponible\"}");
-                }
-                if (activar) {
-                    display_->SetPanelVisible(true);
-                    display_->Actualizar(DatosPanel());
+                    return std::string("{\"error\":\"modulo de puntos no disponible\"}");
                 }
                 return std::string("{\"modo\":\"") + NombreModo() + "\"}";
             });
 
-        mcp.AddTool("self.braille.probar_solenoide",
-            "Prueba un solenoide del traductor Braille: activa la salida indicada (1 a 12, que "
-            "corresponden a C0..C11) durante unos segundos y luego la apaga.",
-            PropertyList({Property("numero", kPropertyTypeInteger, 1, 12),
+        mcp.AddTool("self.braille.texto_escrito",
+            "Devuelve el texto que el usuario ha escrito en Braille en el Modo Escritura. Usalo cuando "
+            "pida leer lo que escribio, y leeselo en voz alta tal cual.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                std::lock_guard<std::mutex> lock(texto_mutex_);
+                return texto_;
+            });
+
+        mcp.AddTool("self.braille.escribir_espacio",
+            "Agrega un espacio entre palabras al texto del Modo Escritura.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                Espacio();
+                return true;
+            });
+
+        mcp.AddTool("self.braille.borrar_ultimo",
+            "Borra el ultimo caracter del texto escrito en el Modo Escritura.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                BorrarUltimo();
+                return true;
+            });
+
+        mcp.AddTool("self.braille.borrar_texto",
+            "Borra todo el texto escrito en el Modo Escritura.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                std::lock_guard<std::mutex> lock(texto_mutex_);
+                texto_.clear();
+                traductor_.Reiniciar();
+                return true;
+            });
+
+        mcp.AddTool("self.braille.probar_punto",
+            "Levanta un punto de lectura del traductor Braille durante unos segundos para probarlo. "
+            "Hay dos celdas (1 y 2) de 6 puntos cada una. En el hardware los puntos tambien se llaman "
+            "solenoides; al hablar con el usuario di siempre 'punto'.",
+            PropertyList({Property("celda", kPropertyTypeInteger, 1, 1, 2),
+                          Property("punto", kPropertyTypeInteger, 1, 6),
                           Property("segundos", kPropertyTypeInteger, 1, 1, PRUEBA_MAX_SEGUNDOS)}),
             [this](const PropertyList& properties) -> ReturnValue {
-                int n = properties["numero"].value<int>();
+                int celda = properties["celda"].value<int>();
+                int punto = properties["punto"].value<int>();
                 int seg = properties["segundos"].value<int>();
                 if (!CambiarModo(kModoPrueba)) {
-                    return std::string("{\"error\":\"PCA9685 no disponible\"}");
+                    return std::string("{\"error\":\"modulo de puntos no disponible\"}");
                 }
-                IniciarPrueba(1 << (n - 1), false, seg);
-                display_->SetPanelVisible(true);
-                return std::string("{\"probando\":\"C") + std::to_string(n - 1) +
-                       "\",\"segundos\":" + std::to_string(seg) + "}";
+                IniciarPrueba(1 << ((celda - 1) * 6 + punto - 1), false, seg);
+                return std::string("{\"probando\":\"celda ") + std::to_string(celda) + " punto " +
+                       std::to_string(punto) + "\",\"segundos\":" + std::to_string(seg) + "}";
             });
 
-        mcp.AddTool("self.braille.probar_secuencia",
-            "Prueba los 12 solenoides uno por uno, en orden (C0 a C11), medio segundo cada uno.",
+        mcp.AddTool("self.braille.probar_puntos_en_secuencia",
+            "Prueba los 12 puntos de lectura uno por uno, en orden (celda 1 puntos 1 a 6 y luego celda 2), "
+            "medio segundo cada uno. Tambien sirve si piden probar los solenoides.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue {
                 if (!CambiarModo(kModoPrueba)) {
-                    return std::string("{\"error\":\"PCA9685 no disponible\"}");
+                    return std::string("{\"error\":\"modulo de puntos no disponible\"}");
                 }
                 IniciarPrueba(0, true, 0);
-                display_->SetPanelVisible(true);
-                return std::string("{\"probando\":\"secuencia C0 a C11\"}");
+                return std::string("{\"probando\":\"secuencia de 12 puntos\"}");
             });
 
-        mcp.AddTool("self.braille.apagar_solenoides",
-            "Apaga todos los solenoides y sale del Modo Escritura o de cualquier prueba.",
+        mcp.AddTool("self.braille.bajar_puntos",
+            "Baja todos los puntos de lectura (apaga los solenoides) y termina el Modo Escritura o "
+            "cualquier prueba.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue {
                 CambiarModo(kModoNormal);
                 return true;
             });
 
-        mcp.AddTool("self.braille.estado_salidas",
-            "Dice el modo actual del traductor (normal, escritura, prueba o falla), que solenoides "
-            "estan activos y, si hubo una falla, el motivo.",
+        mcp.AddTool("self.braille.estado_puntos",
+            "Dice el modo actual del traductor (normal, escritura, prueba o falla), que puntos de lectura "
+            "estan levantados y, si hubo una falla, el motivo.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue {
                 uint16_t m = pca_.Estado();
                 std::string activos;
                 for (int i = 0; i < 12; i++) {
                     if ((m >> i) & 1) {
                         if (!activos.empty()) activos += ",";
-                        activos += "\"C" + std::to_string(i) + "\"";
+                        activos += "\"celda " + std::to_string(i / 6 + 1) + " punto " +
+                                   std::to_string(i % 6 + 1) + "\"";
                     }
                 }
                 std::string falla;
@@ -593,12 +782,12 @@ private:
                     std::lock_guard<std::mutex> lock(modo_mutex_);
                     falla = falla_motivo_;
                 }
-                return std::string("{\"modo\":\"") + NombreModo() + "\",\"activos\":[" +
+                return std::string("{\"modo\":\"") + NombreModo() + "\",\"puntos_levantados\":[" +
                        activos + "],\"falla\":\"" + falla + "\"}";
             });
 
         mcp.AddTool("self.braille.tema_pantalla",
-            "Cambia el tema de color del panel de sensores. Temas: 'oceano' (azul y aguamarina), "
+            "Cambia el tema de color de las pantallas del traductor. Temas: 'oceano' (azul y aguamarina), "
             "'terminal' (negro y verde fosforo) y 'lavanda' (claro, fondo lila).",
             PropertyList({Property("tema", kPropertyTypeString)}),
             [this](const PropertyList& properties) -> ReturnValue {
@@ -610,7 +799,7 @@ private:
             });
 
         mcp.AddTool("self.braille.temperatura_solenoide",
-            "Lee la temperatura del solenoide con el termopar tipo K (MAX6675), en grados Celsius.",
+            "Lee la temperatura de los puntos de lectura (solenoides) con el termopar tipo K, en grados Celsius.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue {
                 std::lock_guard<std::mutex> lock(hw_mutex_);
                 if (!temp_ok_) {
@@ -622,7 +811,7 @@ private:
             });
 
         mcp.AddTool("self.braille.leer_teclado",
-            "Lee los 12 pulsadores del teclado Braille (DI1 a DI12) y dice cuales estan oprimidos.",
+            "Lee las 12 teclas del teclado Braille y dice cuales estan oprimidas (1 a 6 = celda 1, 7 a 12 = celda 2).",
             PropertyList(), [this](const PropertyList&) -> ReturnValue {
                 std::string json = "{\"oprimidos\":[";
                 bool first = true;
