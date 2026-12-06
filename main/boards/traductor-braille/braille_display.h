@@ -19,6 +19,9 @@
 #include <string>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <atomic>
+#include <esp_heap_caps.h>
 
 enum PantallaBraille { kPantallaNinguna = 0, kPantallaVariables = 1, kPantallaEscritura = 2, kPantallaLectura = 3 };
 
@@ -85,6 +88,45 @@ private:
 
     int pantalla_ = kPantallaNinguna;
     int tema_ = 0;
+
+    // Espejo de la pantalla para la pagina web (RGB565, mismo contenido que el TFT)
+    uint16_t* espejo_ = nullptr;
+    std::mutex espejo_mutex_;
+    std::atomic<bool> espejo_cambio_{false};
+    bool espejo_swap_ = false;
+
+    // LVGL avisa antes de enviar cada franja al TFT: se copia al espejo
+    static void EspejoFlush(lv_event_t* e) {
+        auto* self = static_cast<BrailleDisplay*>(lv_event_get_user_data(e));
+        auto* disp = static_cast<lv_display_t*>(lv_event_get_target(e));
+        auto* a = static_cast<const lv_area_t*>(lv_event_get_param(e));
+        lv_draw_buf_t* buf = lv_display_get_buf_active(disp);
+        if (self->espejo_ == nullptr || a == nullptr || buf == nullptr || buf->data == nullptr) return;
+        int w = a->x2 - a->x1 + 1;
+        uint32_t stride = buf->header.stride ? buf->header.stride : (uint32_t)w * 2;
+        std::lock_guard<std::mutex> lock(self->espejo_mutex_);
+        for (int y = a->y1; y <= a->y2; y++) {
+            if (y < 0 || y >= DISPLAY_HEIGHT) continue;
+            const uint8_t* src = buf->data + (size_t)(y - a->y1) * stride;
+            for (int x = a->x1; x <= a->x2; x++) {
+                if (x < 0 || x >= DISPLAY_WIDTH) continue;
+                const uint8_t* px = src + (x - a->x1) * 2;
+                uint16_t c = (uint16_t)px[0] | ((uint16_t)px[1] << 8);
+                if (self->espejo_swap_) c = (uint16_t)((c >> 8) | (c << 8));
+                self->espejo_[y * DISPLAY_WIDTH + x] = c;
+            }
+        }
+        self->espejo_cambio_ = true;
+    }
+
+    void IniciarEspejo() {
+        espejo_ = static_cast<uint16_t*>(heap_caps_calloc(DISPLAY_WIDTH * DISPLAY_HEIGHT, 2,
+                                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (espejo_ == nullptr || display_ == nullptr) return;
+        espejo_swap_ = lv_display_get_color_format(display_) == LV_COLOR_FORMAT_RGB565_SWAPPED;
+        lv_display_add_event_cb(display_, EspejoFlush, LV_EVENT_FLUSH_START, this);
+        lv_obj_invalidate(lv_screen_active());   // primer cuadro completo
+    }
 
     // Variables
     lv_obj_t* var_ = nullptr;
@@ -649,7 +691,7 @@ private:
             lv_label_set_text(frase_, d.frase.empty() ? "Esperando..." : d.frase.c_str());
         }
         char buf[40];
-        if (d.total > 0 && d.paso > 0) snprintf(buf, sizeof(buf), "letra %d de %d", d.paso, d.total);
+        if (d.total > 0 && d.paso > 0) snprintf(buf, sizeof(buf), "paso %d de %d", d.paso, d.total);
         else if (d.total > 0) snprintf(buf, sizeof(buf), "listo");
         else snprintf(buf, sizeof(buf), "habla para leer");
         lv_label_set_text(info_, buf);
@@ -662,7 +704,7 @@ private:
         }
         float frac = d.total > 0 ? (float)d.paso / d.total : 0;
         lv_obj_set_width(avance_fill_, (int32_t)(120 * (frac > 1 ? 1 : frac)));
-        snprintf(buf, sizeof(buf), "%.1f s por letra", d.seg_letra);
+        snprintf(buf, sizeof(buf), "%.1f s por paso", d.seg_letra);
         lv_label_set_text(velocidad_, buf);
     }
 
@@ -684,6 +726,34 @@ public:
         ConstruirLectura();
         ConstruirArranque();
         AplicarTema();
+        IniciarEspejo();
+    }
+
+    // Copia comprimida de la pantalla (RLE) para enviarla por MQTT.
+    // Formato: 'F' 'B' 1, ancho (2 bytes), alto (2 bytes), y luego rachas de
+    // [cantidad 1..255][color RGB565, 2 bytes little endian].
+    // Devuelve false si la pantalla no cambio desde la ultima copia (salvo forzar).
+    bool CopiaPantalla(std::string& out, bool forzar) {
+        if (espejo_ == nullptr) return false;
+        if (!espejo_cambio_.exchange(false) && !forzar) return false;
+        const int n = DISPLAY_WIDTH * DISPLAY_HEIGHT;
+        out.clear();
+        out.reserve(8192);
+        out.push_back('F'); out.push_back('B'); out.push_back(1);
+        out.push_back(DISPLAY_WIDTH & 0xFF); out.push_back(DISPLAY_WIDTH >> 8);
+        out.push_back(DISPLAY_HEIGHT & 0xFF); out.push_back(DISPLAY_HEIGHT >> 8);
+        std::lock_guard<std::mutex> lock(espejo_mutex_);
+        int i = 0;
+        while (i < n) {
+            uint16_t c = espejo_[i];
+            int k = 1;
+            while (i + k < n && k < 255 && espejo_[i + k] == c) k++;
+            out.push_back((char)k);
+            out.push_back((char)(c & 0xFF));
+            out.push_back((char)(c >> 8));
+            i += k;
+        }
+        return true;
     }
 
     // Rostro propio en lugar de los emojis de XiaoZhi

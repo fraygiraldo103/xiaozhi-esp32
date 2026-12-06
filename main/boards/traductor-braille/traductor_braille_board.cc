@@ -9,6 +9,8 @@
 // cada celda (teclas 1-6 y 7-12) es un caracter; se reconoce al soltar las teclas.
 // Pantallas propias: Variables (doble clic) y Escritura (triple clic / modo escritura).
 // Teclas de funcion opcionales en C12..C15 del multiplexor (TECLAS_FUNCION en config.h).
+// Version 4: telemetria MQTT para la pagina web (variables, modo y copia de la pantalla).
+// Version 3: Modo Lectura por silabas (las dos celdas a la vez).
 // Version 2: tiempo de confirmacion en la escritura, Modo Lectura (voz -> Braille con
 // deletreo), clics del boton BOOT contados por el firmware, arranque y rostro propios.
 
@@ -22,6 +24,7 @@
 #include "led/single_led.h"
 #include "current_monitor.h"
 #include "braille_display.h"
+#include "telemetria_mqtt.h"
 #include "pca9685.h"
 #include "braille_es.h"
 #include "settings.h"
@@ -51,6 +54,7 @@ private:
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     std::vector<uint8_t> i2c_found_;
     CurrentMonitor corriente_;
+    TelemetriaMqtt telemetria_;
 
     // Lecturas en cache (las actualiza la tarea de sensores cada 500 ms)
     std::mutex hw_mutex_;          // protege el multiplexor y el MAX6675
@@ -374,13 +378,8 @@ private:
 
     // Prepara la frase y devuelve el deletreo para la voz
     std::string IniciarLectura(const std::string& frase) {
-        std::vector<PasoBraille> pasos = CodificarTexto(frase);
-        std::string deletreo;
-        for (const auto& p : pasos) {
-            if (p.espacio) { deletreo += " / "; continue; }
-            if (!deletreo.empty() && deletreo.back() != ' ') deletreo += ", ";
-            deletreo += p.hablado;
-        }
+        std::string deletreo;   // silabas: "ho - la / mun - do"
+        std::vector<PasoBraille> pasos = CodificarTexto(frase, &deletreo);
         std::lock_guard<std::mutex> lock(lectura_mutex_);
         lec_pasos_ = std::move(pasos);
         lec_frase_ = frase;
@@ -394,7 +393,7 @@ private:
         if (ms > LECTURA_VEL_MAX_MS) ms = LECTURA_VEL_MAX_MS;
         {
             std::lock_guard<std::mutex> lock(lectura_mutex_);
-            if (lec_activa_) {   // conservar la letra actual al cambiar la velocidad
+            if (lec_activa_) {   // conservar el paso actual al cambiar la velocidad
                 int idx = (xTaskGetTickCount() - lec_t0_) / pdMS_TO_TICKS(vel_ms_);
                 lec_t0_ = xTaskGetTickCount() - idx * pdMS_TO_TICKS(ms);
             }
@@ -540,6 +539,54 @@ private:
             }
         }
         return d;
+    }
+
+    // ---------- Telemetria (pagina web) ----------
+    std::string EstadoJson() {
+        LecturaSensor sol, tot;
+        corriente_.Snapshot(sol, tot);
+        PanelDatos d = DatosPanel();
+        std::string texto, falla;
+        {
+            std::lock_guard<std::mutex> lock(texto_mutex_);
+            texto = texto_;
+        }
+        {
+            std::lock_guard<std::mutex> lock(modo_mutex_);
+            falla = falla_motivo_;
+        }
+        const char* pantallas[] = {"ninguna", "variables", "escritura", "lectura"};
+        int p = display_ ? display_->Pantalla() : 0;
+        if (p < 0 || p > 3) p = 0;
+        char buf[640];
+        snprintf(buf, sizeof(buf),
+            "{\"t\":%lu,\"modo\":\"%s\",\"pantalla\":\"%s\",\"tema\":\"%s\","
+            "\"total\":{\"ok\":%d,\"a\":%.3f,\"v\":%.2f,\"w\":%.2f,\"max\":%.3f},"
+            "\"punto\":{\"ok\":%d,\"a\":%.3f,\"v\":%.2f,\"w\":%.2f,\"max\":%.3f},"
+            "\"temp\":{\"ok\":%d,\"c\":%.1f},"
+            "\"lim\":{\"total\":%.2f,\"punto\":%.2f,\"temp\":%.1f},"
+            "\"salidas\":%u,\"entradas\":%u,\"esp_ms\":%d,\"vel_ms\":%d,",
+            (unsigned long)(xTaskGetTickCount() * portTICK_PERIOD_MS), NombreModo(), pantallas[p],
+            display_ ? display_->TemaActual() : "",
+            tot.ok, tot.corriente_a, tot.voltaje_bus_v, tot.potencia_w, tot.max_corriente_a,
+            sol.ok, sol.corriente_a, sol.voltaje_bus_v, sol.potencia_w, sol.max_corriente_a,
+            d.temp_ok, d.temp_c,
+            LIMITE_CORRIENTE_TOTAL_A, LIMITE_CORRIENTE_C0_A, LIMITE_TEMPERATURA_C,
+            (unsigned)pca_.Estado(), (unsigned)MascaraTeclas(), espera_ms_, vel_ms_);
+        std::string j = buf;
+        j += "\"falla\":\"" + JsonEscapar(falla) + "\",";
+        snprintf(buf, sizeof(buf), "\"celdas\":{\"entrada\":[%u,%u],\"salida\":[%u,%u],\"espera\":[%.2f,%.2f]},",
+                 d.entrada[0], d.entrada[1], d.salida[0], d.salida[1], d.espera[0], d.espera[1]);
+        j += buf;
+        j += "\"letras\":{\"entrada\":[\"" + JsonEscapar(d.letra_entrada[0]) + "\",\"" +
+             JsonEscapar(d.letra_entrada[1]) + "\"],\"salida\":[\"" + JsonEscapar(d.letra_salida[0]) +
+             "\",\"" + JsonEscapar(d.letra_salida[1]) + "\"]},";
+        j += "\"palabra\":\"" + JsonEscapar(d.palabra) + "\",\"texto\":\"" + JsonEscapar(texto) + "\",";
+        snprintf(buf, sizeof(buf), "\"lectura\":{\"paso\":%d,\"total\":%d,\"seg\":%.1f,", d.paso, d.total,
+                 d.seg_letra);
+        j += buf;
+        j += "\"frase\":\"" + JsonEscapar(d.frase) + "\"}}";
+        return j;
     }
 
     // Teclas de funcion en los canales libres del multiplexor (C12..C15)
@@ -900,10 +947,11 @@ private:
             });
 
         mcp.AddTool("self.braille.leer_en_braille",
-            "Modo Lectura: muestra en los puntos de lectura, caracter por caracter, la palabra o frase "
+            "Modo Lectura: muestra en los puntos de lectura, por silabas (dos caracteres a la vez, uno en "
+            "cada celda), la palabra o frase "
             "que dijo el usuario (activa el Modo Lectura si hace falta). Despues de llamarla, deletrea en voz "
-            "alta lo que devuelve 'deletrear', con una pausa de 'segundos_por_letra' entre letras, y al "
-            "final di la palabra o frase completa ('decir_al_final'). No agregues otros comentarios.",
+            "alta lo que devuelve 'deletrear', silaba por silaba (las silabas vienen separadas por ' - ' "
+            "y las palabras por ' / '), con una pausa de 'segundos_por_paso' entre silabas, y al final di la palabra o frase completa ('decir_al_final'). No agregues otros comentarios.",
             PropertyList({Property("texto", kPropertyTypeString)}),
             [this](const PropertyList& properties) -> ReturnValue {
                 std::string texto = properties["texto"].value<std::string>();
@@ -913,12 +961,12 @@ private:
                 std::string deletreo = IniciarLectura(texto);
                 char seg[16];
                 snprintf(seg, sizeof(seg), "%.1f", vel_ms_ / 1000.0f);
-                return std::string("{\"deletrear\":\"") + JsonEscapar(deletreo) + "\",\"segundos_por_letra\":" +
+                return std::string("{\"deletrear\":\"") + JsonEscapar(deletreo) + "\",\"segundos_por_paso\":" +
                        seg + ",\"decir_al_final\":\"" + JsonEscapar(texto) + "\"}";
             });
 
         mcp.AddTool("self.braille.velocidad_lectura",
-            "Cambia la velocidad del deletreo en el Modo Lectura. 'decimas' es el tiempo por letra en "
+            "Cambia la velocidad del deletreo en el Modo Lectura. 'decimas' es el tiempo que se muestra cada paso (silaba) en "
             "decimas de segundo (5 = medio segundo, 15 = 1,5 segundos, 50 = 5 segundos). Para 'mas rapido' "
             "o 'mas lento' usa self.braille.cambiar_velocidad_lectura.",
             PropertyList({Property("decimas", kPropertyTypeInteger, LECTURA_VELOCIDAD_MS / 100,
@@ -926,7 +974,7 @@ private:
             [this](const PropertyList& properties) -> ReturnValue {
                 CambiarVelocidad(properties["decimas"].value<int>() * 100);
                 char buf[48];
-                snprintf(buf, sizeof(buf), "{\"segundos_por_letra\":%.1f}", vel_ms_ / 1000.0f);
+                snprintf(buf, sizeof(buf), "{\"segundos_por_paso\":%.1f}", vel_ms_ / 1000.0f);
                 return std::string(buf);
             });
 
@@ -939,7 +987,7 @@ private:
                 bool rapido = s.find("rap") != std::string::npos || s.find("RAP") != std::string::npos;
                 CambiarVelocidad(vel_ms_ + (rapido ? -LECTURA_VEL_PASO_MS : LECTURA_VEL_PASO_MS));
                 char buf[48];
-                snprintf(buf, sizeof(buf), "{\"segundos_por_letra\":%.1f}", vel_ms_ / 1000.0f);
+                snprintf(buf, sizeof(buf), "{\"segundos_por_paso\":%.1f}", vel_ms_ / 1000.0f);
                 return std::string(buf);
             });
 
@@ -1064,6 +1112,10 @@ public:
         InitializeMax6675();
         InitializeTools();
         StartIoTask();
+        telemetria_.Start([this]() { return EstadoJson(); },
+                          [this](std::string& out, bool forzar) {
+                              return display_ != nullptr && display_->CopiaPantalla(out, forzar);
+                          });
         if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
             GetBacklight()->RestoreBrightness();
         }

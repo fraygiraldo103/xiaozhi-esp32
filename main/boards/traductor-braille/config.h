@@ -122,4 +122,17 @@
 #define MAX6675_CS_PIN          GPIO_NUM_46  // pin de arranque: solo salida
 #define MAX6675_SCK_PIN         GPIO_NUM_3   // pin de arranque: solo salida
 
+// ---------------- Telemetria MQTT (pagina web) ----------------
+// Servidor MQTT publico: la pagina se conecta al mismo servidor por WebSocket seguro
+// (wss://broker.emqx.io:8084/mqtt). Cambia MQTT_TEMA si quieres otro canal; debe
+// ser el mismo que se escribe en la pagina.
+#define MQTT_HABILITADO           1
+#define MQTT_SERVIDOR             "broker.emqx.io"
+#define MQTT_PUERTO               1883
+#define MQTT_TEMA                 "fryia/tb-8k3m"   // + /estado, /pantalla, /conexion
+#define MQTT_ESTADO_MS            500     // variables y modo
+#define MQTT_PANTALLA_MS          1000    // copia de la pantalla (solo si cambio)
+#define MQTT_PANTALLA_FORZAR_MS   10000   // copia completa aunque no cambie
+#define MQTT_REINTENTO_MS         5000
+
 #endif // _BOARD_CONFIG_H_
