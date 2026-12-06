@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
+#include <cstring>
 
 #define BR(p1, p2, p3, p4, p5, p6) \
     (uint8_t)((p1) | ((p2) << 1) | ((p3) << 2) | ((p4) << 3) | ((p5) << 4) | ((p6) << 5))
@@ -156,6 +158,92 @@ public:
         return r;
     }
 };
+
+// ---------------- Texto -> Braille (Modo Lectura) ----------------
+// Cada paso muestra un caracter en las dos celdas de lectura:
+//  - letra o signo normal: celda 1 = caracter, celda 2 vacia
+//  - mayuscula: celda 1 = prefijo de mayuscula, celda 2 = letra
+//  - primer digito de un numero: celda 1 = prefijo de numero, celda 2 = digito
+//  - espacio: las dos celdas vacias
+struct PasoBraille {
+    uint8_t celda[2] = {0, 0};
+    std::string letra[2];      // lo que se muestra debajo de cada celda
+    std::string hablado;       // como se deletrea en voz alta ("" en los espacios)
+    bool espacio = false;
+};
+
+static inline std::vector<PasoBraille> CodificarTexto(const std::string& texto) {
+    std::vector<PasoBraille> pasos;
+    bool numero = false;
+    size_t i = 0;
+    while (i < texto.size()) {
+        unsigned char c = (unsigned char)texto[i];
+        PasoBraille p;
+        // Espacios y saltos de linea
+        if (c == ' ' || c == '\n' || c == '\t' || c == '\r') {
+            i++;
+            numero = false;
+            if (!pasos.empty() && pasos.back().espacio) continue;   // un solo espacio seguido
+            p.espacio = true;
+            pasos.push_back(p);
+            continue;
+        }
+        // Digitos
+        if (c >= '0' && c <= '9') {
+            int idx = (c == '0') ? 9 : (c - '1');
+            uint8_t pat = kSignosBraille[idx].puntos;
+            if (!numero) {
+                p.celda[0] = kPrefijoNumero; p.letra[0] = "#";
+                p.celda[1] = pat; p.letra[1] = std::string(1, (char)c);
+                numero = true;
+            } else {
+                p.celda[0] = pat; p.letra[0] = std::string(1, (char)c);
+            }
+            p.hablado = kDigitosHablados[idx];
+            pasos.push_back(p);
+            i++;
+            continue;
+        }
+        // Signos de apertura del espanol: mismo signo que el de cierre
+        if (texto.compare(i, 2, "\xC2\xBF") == 0) { i += 2; c = '?'; }
+        else if (texto.compare(i, 2, "\xC2\xA1") == 0) { i += 2; c = '!'; }
+        else c = 0;
+        bool hallado = false;
+        for (const auto& s : kSignosBraille) {
+            size_t lmin = strlen(s.minuscula), lmay = strlen(s.mayuscula);
+            bool es_min, es_may = false;
+            if (c != 0) es_min = (s.minuscula[0] == (char)c && lmin == 1);
+            else {
+                es_min = texto.compare(i, lmin, s.minuscula) == 0;
+                es_may = !es_min && s.tipo == kLetra && texto.compare(i, lmay, s.mayuscula) == 0;
+            }
+            if (!es_min && !es_may) continue;
+            if (c == 0) i += es_min ? lmin : lmay;
+            // Punto y coma dentro de un numero no lo terminan
+            if (!(numero && (s.puntos == BR(0,0,1,0,0,0) || s.puntos == BR(0,1,0,0,0,0)))) {
+                numero = false;
+            }
+            if (es_may) {
+                p.celda[0] = kPrefijoMayuscula; p.letra[0] = "^";
+                p.celda[1] = s.puntos; p.letra[1] = s.mayuscula;
+                p.hablado = std::string(s.hablado) + " mayuscula";
+            } else {
+                p.celda[0] = s.puntos; p.letra[0] = s.minuscula;
+                p.hablado = s.hablado;
+            }
+            pasos.push_back(p);
+            hallado = true;
+            break;
+        }
+        if (!hallado && c == 0) {
+            // Caracter sin representacion: se salta completo (todos sus bytes UTF-8)
+            i++;
+            while (i < texto.size() && ((unsigned char)texto[i] & 0xC0) == 0x80) i++;
+        }
+    }
+    while (!pasos.empty() && pasos.back().espacio) pasos.pop_back();
+    return pasos;
+}
 
 #undef BR
 #endif // _BRAILLE_ES_H_

@@ -88,6 +88,17 @@
 #define SECUENCIA_PASO_MS         500     // tiempo por solenoide en la prueba en secuencia
 #define ESCRITURA_MANTENER_MS     1500    // tiempo que la celda de salida muestra el caracter reconocido
 #define ESCRITURA_TEXTO_MAX       120     // bytes de texto escrito que se guardan
+#define ESCRITURA_ESPERA_MS       3000    // tiempo sin tocar una celda para reconocer el caracter (por voz: 1-10 s)
+
+// Modo Lectura (voz -> Braille)
+#define LECTURA_VELOCIDAD_MS      1500    // tiempo por caracter al deletrear (por voz)
+#define LECTURA_VEL_MIN_MS        500
+#define LECTURA_VEL_MAX_MS        5000
+#define LECTURA_VEL_PASO_MS       500     // paso de "mas rapido" / "mas lento"
+#define LECTURA_PAUSA_MS          150     // puntos abajo entre un caracter y el siguiente
+
+// Boton BOOT: tiempo sin clics para dar por terminada una rafaga (1 a 4 clics)
+#define CLICS_VENTANA_MS          450
 
 // ---------------- Multiplexor 74HC4067 (teclado) ----------------
 #define MUX_S0_PIN              GPIO_NUM_14

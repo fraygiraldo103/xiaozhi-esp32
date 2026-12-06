@@ -9,6 +9,8 @@
 // cada celda (teclas 1-6 y 7-12) es un caracter; se reconoce al soltar las teclas.
 // Pantallas propias: Variables (doble clic) y Escritura (triple clic / modo escritura).
 // Teclas de funcion opcionales en C12..C15 del multiplexor (TECLAS_FUNCION en config.h).
+// Version 2: tiempo de confirmacion en la escritura, Modo Lectura (voz -> Braille con
+// deletreo), clics del boton BOOT contados por el firmware, arranque y rostro propios.
 
 #include "wifi_board.h"
 #include "codecs/no_audio_codec.h"
@@ -22,6 +24,7 @@
 #include "braille_display.h"
 #include "pca9685.h"
 #include "braille_es.h"
+#include "settings.h"
 
 #include <esp_log.h>
 #include <esp_rom_sys.h>
@@ -56,7 +59,7 @@ private:
     bool teclas_[MUX_NUM_KEYS] = {};
 
     // Salidas y modos
-    enum Modo { kModoNormal = 0, kModoEscritura = 1, kModoPrueba = 2, kModoFalla = 3 };
+    enum Modo { kModoNormal = 0, kModoEscritura = 1, kModoPrueba = 2, kModoFalla = 3, kModoLectura = 4 };
     Pca9685 pca_;
     std::atomic<int> modo_{kModoNormal};
     std::mutex modo_mutex_;
@@ -73,6 +76,21 @@ private:
     uint8_t celda_mostrar_[2] = {};     // ultimo caracter reconocido en la celda
     TickType_t celda_hasta_[2] = {};
     std::string celda_letra_[2];        // caracter que muestra cada celda de lectura
+    TickType_t celda_ultimo_[2] = {};   // ultima vez que se oprimio una tecla de la celda
+    int espera_ms_ = ESCRITURA_ESPERA_MS;   // tiempo sin tocar la celda para confirmar el caracter
+
+    // Modo Lectura
+    std::mutex lectura_mutex_;
+    std::vector<PasoBraille> lec_pasos_;
+    std::string lec_frase_;
+    TickType_t lec_t0_ = 0;
+    bool lec_activa_ = false;           // hay una frase en curso
+    int vel_ms_ = LECTURA_VELOCIDAD_MS; // tiempo por caracter
+
+    // Boton BOOT
+    volatile TickType_t boton_abajo_ = 0;
+    volatile TickType_t ultimo_clic_ = 0;
+    std::atomic<int> clics_{0};
     std::mutex texto_mutex_;
     std::string texto_;
 
@@ -159,35 +177,46 @@ private:
             DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
 
+    // Los clics se cuentan aqui y se interpretan en la tarea de E/S cuando termina la rafaga:
+    // 1 = hablar, 2 = Variables, 3 = Modo Escritura, 4 = Modo Lectura.
     void InitializeButtons() {
-        boot_button_.OnClick([this]() {
-            auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateStarting) {
-                EnterWifiConfigMode();
-                return;
-            }
-            app.ToggleChatState();
-        });
-        // Doble clic: mostrar u ocultar el panel de sensores
-        // Doble clic: mostrar u ocultar la pantalla de Variables
-        boot_button_.OnDoubleClick([this]() {
-            if (display_->Pantalla() == kPantallaVariables) {
-                display_->SetPantalla(modo_ == kModoEscritura ? kPantallaEscritura : kPantallaNinguna);
-            } else {
-                display_->SetPantalla(kPantallaVariables);
+        boot_button_.OnPressDown([this]() { boton_abajo_ = xTaskGetTickCount(); });
+        boot_button_.OnPressUp([this]() {
+            TickType_t ahora = xTaskGetTickCount();
+            if (ahora - boton_abajo_ < pdMS_TO_TICKS(600)) {
+                clics_++;
+                ultimo_clic_ = ahora;
             }
         });
-        // Triple clic: activar o desactivar el Modo Escritura
-        boot_button_.OnMultipleClick([this]() {
-            bool activar = modo_ != kModoEscritura;
-            CambiarModo(activar ? kModoEscritura : kModoNormal);
-        }, 3);
-        // Pulsacion larga con el panel visible: cambiar de tema
-        boot_button_.OnLongPress([this]() {
-            if (display_->PanelVisible()) {
-                display_->SiguienteTema();
-            }
-        });
+        // Pulsacion larga: cambiar de tema de color
+        boot_button_.OnLongPress([this]() { display_->SiguienteTema(); });
+    }
+
+    void AccionClics(int n) {
+        auto& app = Application::GetInstance();
+        switch (n) {
+            case 1:
+                if (app.GetDeviceState() == kDeviceStateStarting) EnterWifiConfigMode();
+                else app.ToggleChatState();
+                break;
+            case 2:
+                if (display_->Pantalla() == kPantallaVariables) {
+                    int m = modo_;
+                    display_->SetPantalla(m == kModoEscritura ? kPantallaEscritura
+                                          : m == kModoLectura ? kPantallaLectura : kPantallaNinguna);
+                } else {
+                    display_->SetPantalla(kPantallaVariables);
+                }
+                break;
+            case 3:
+                CambiarModo(modo_ == kModoEscritura ? kModoNormal : kModoEscritura);
+                break;
+            case 4:
+                CambiarModo(modo_ == kModoLectura ? kModoNormal : kModoLectura);
+                break;
+            default:
+                break;
+        }
     }
 
     // ---------- Salidas: habilitar, apagar y fallas ----------
@@ -213,6 +242,12 @@ private:
         std::lock_guard<std::mutex> lock(modo_mutex_);
         pca_.ApagarTodo();
         falla_motivo_.clear();
+        if (nuevo == kModoLectura) {
+            std::lock_guard<std::mutex> lk(lectura_mutex_);
+            lec_activa_ = false;
+            lec_pasos_.clear();
+            lec_frase_.clear();
+        }
         if (nuevo == kModoEscritura) {
             traductor_.Reiniciar();
             for (int c = 0; c < 2; c++) {
@@ -288,23 +323,91 @@ private:
             uint8_t m = (teclas >> (6 * c)) & 0x3F;
             uint8_t s = 0;
             if (m) {
+                // Se puede formar la letra oprimiendo las teclas juntas o una tras otra
                 celda_acum_[c] |= m;
                 celda_activa_[c] = true;
+                celda_ultimo_[c] = ahora;
                 s = celda_acum_[c];
             } else if (celda_activa_[c]) {
-                uint8_t puntos = celda_acum_[c];
-                celda_activa_[c] = false;
-                celda_acum_[c] = 0;
-                celda_letra_[c] = CaracterCompleto(c, puntos);
-                celda_mostrar_[c] = puntos;
-                celda_hasta_[c] = ahora + pdMS_TO_TICKS(ESCRITURA_MANTENER_MS);
-                s = puntos;
+                if (ahora - celda_ultimo_[c] >= pdMS_TO_TICKS(espera_ms_)) {
+                    uint8_t puntos = celda_acum_[c];
+                    celda_activa_[c] = false;
+                    celda_acum_[c] = 0;
+                    celda_letra_[c] = CaracterCompleto(c, puntos);
+                    celda_mostrar_[c] = puntos;
+                    celda_hasta_[c] = ahora + pdMS_TO_TICKS(ESCRITURA_MANTENER_MS);
+                    s = puntos;
+                } else {
+                    s = celda_acum_[c];   // todavia esperando: vista previa
+                }
             } else if ((int32_t)(celda_hasta_[c] - ahora) > 0) {
                 s = celda_mostrar_[c];
             }
             salida |= (uint16_t)s << (6 * c);
         }
         return salida;
+    }
+
+    // ---------- Modo Lectura ----------
+    // Cada caracter se muestra vel_ms_ menos una pausa corta con los puntos abajo,
+    // para que dos letras iguales seguidas se sientan como dos.
+    uint16_t Lectura() {
+        std::lock_guard<std::mutex> lock(lectura_mutex_);
+        if (!lec_activa_) return 0;
+        TickType_t trans = xTaskGetTickCount() - lec_t0_;
+        int idx = trans / pdMS_TO_TICKS(vel_ms_);
+        if (idx >= (int)lec_pasos_.size()) {
+            lec_activa_ = false;
+            return 0;
+        }
+        TickType_t fase = trans % pdMS_TO_TICKS(vel_ms_);
+        if (fase >= pdMS_TO_TICKS(vel_ms_ - LECTURA_PAUSA_MS)) return 0;
+        const PasoBraille& p = lec_pasos_[idx];
+        return (uint16_t)p.celda[0] | ((uint16_t)p.celda[1] << 6);
+    }
+
+    int PasoLectura() {   // 1..total mientras se muestra, 0 si no hay frase en curso
+        if (!lec_activa_) return 0;
+        int idx = (xTaskGetTickCount() - lec_t0_) / pdMS_TO_TICKS(vel_ms_);
+        return idx < (int)lec_pasos_.size() ? idx + 1 : 0;
+    }
+
+    // Prepara la frase y devuelve el deletreo para la voz
+    std::string IniciarLectura(const std::string& frase) {
+        std::vector<PasoBraille> pasos = CodificarTexto(frase);
+        std::string deletreo;
+        for (const auto& p : pasos) {
+            if (p.espacio) { deletreo += " / "; continue; }
+            if (!deletreo.empty() && deletreo.back() != ' ') deletreo += ", ";
+            deletreo += p.hablado;
+        }
+        std::lock_guard<std::mutex> lock(lectura_mutex_);
+        lec_pasos_ = std::move(pasos);
+        lec_frase_ = frase;
+        lec_t0_ = xTaskGetTickCount();
+        lec_activa_ = !lec_pasos_.empty();
+        return deletreo;
+    }
+
+    void CambiarVelocidad(int ms) {
+        if (ms < LECTURA_VEL_MIN_MS) ms = LECTURA_VEL_MIN_MS;
+        if (ms > LECTURA_VEL_MAX_MS) ms = LECTURA_VEL_MAX_MS;
+        {
+            std::lock_guard<std::mutex> lock(lectura_mutex_);
+            if (lec_activa_) {   // conservar la letra actual al cambiar la velocidad
+                int idx = (xTaskGetTickCount() - lec_t0_) / pdMS_TO_TICKS(vel_ms_);
+                lec_t0_ = xTaskGetTickCount() - idx * pdMS_TO_TICKS(ms);
+            }
+            vel_ms_ = ms;
+        }
+        Settings settings("braille", true);
+        settings.SetInt("vel_ms", ms);
+    }
+
+    void CambiarEspera(int ms) {
+        espera_ms_ = ms;
+        Settings settings("braille", true);
+        settings.SetInt("espera_ms", ms);
     }
 
     // Devuelve lo que se muestra debajo de la celda de lectura
@@ -356,6 +459,8 @@ private:
             return;   // ya se apago todo en Falla()
         } else if (modo == kModoEscritura) {
             deseada = Escritura();
+        } else if (modo == kModoLectura) {
+            deseada = Lectura();
         } else if (modo == kModoPrueba) {
             TickType_t ahora = xTaskGetTickCount();
             std::lock_guard<std::mutex> lock(modo_mutex_);
@@ -402,11 +507,36 @@ private:
             d.entrada[c] = ent;
             d.salida[c] = sal;
             if (ent) d.letra_entrada[c] = TraductorBraille::Mostrar(traductor_.Previsualizar(ent), ent);
-            if (sal) {
+            if (d.modo == kModoEscritura && celda_activa_[c] && !((teclas >> (6 * c)) & 0x3F)) {
+                d.espera[c] = (float)(ahora - celda_ultimo_[c]) / pdMS_TO_TICKS(espera_ms_);
+            }
+            if (sal && d.modo != kModoLectura) {
                 bool mostrando = d.modo == kModoEscritura && sal == celda_mostrar_[c] &&
                                  (int32_t)(celda_hasta_[c] - ahora) > 0;
                 d.letra_salida[c] = mostrando ? celda_letra_[c]
                                               : TraductorBraille::Mostrar(traductor_.Previsualizar(sal), sal);
+            }
+        }
+        if (d.modo == kModoEscritura) {
+            size_t esp = texto_.rfind(' ');
+            std::string pal = esp == std::string::npos ? texto_ : texto_.substr(esp + 1);
+            size_t i = pal.size();
+            int n = 0;
+            while (i > 0 && n < 9) {   // ultimos 9 caracteres
+                i--;
+                if (((uint8_t)pal[i] & 0xC0) != 0x80) n++;
+            }
+            d.palabra = pal.substr(i);
+        }
+        if (d.modo == kModoLectura) {
+            std::lock_guard<std::mutex> lk(lectura_mutex_);
+            d.frase = lec_frase_;
+            d.total = lec_pasos_.size();
+            d.paso = PasoLectura();
+            d.seg_letra = vel_ms_ / 1000.0f;
+            if (d.paso > 0) {
+                const PasoBraille& p = lec_pasos_[d.paso - 1];
+                for (int c = 0; c < 2; c++) d.letra_salida[c] = p.letra[c];
             }
         }
         return d;
@@ -443,9 +573,12 @@ private:
         if (display_ == nullptr || anterior == actual) return;
         if (actual == kModoEscritura) {
             display_->SetPantalla(kPantallaEscritura);
+        } else if (actual == kModoLectura) {
+            display_->SetPantalla(kPantallaLectura);
         } else if (actual == kModoPrueba || actual == kModoFalla) {
             display_->SetPantalla(kPantallaVariables);
-        } else if (anterior == kModoEscritura && display_->Pantalla() == kPantallaEscritura) {
+        } else if ((anterior == kModoEscritura && display_->Pantalla() == kPantallaEscritura) ||
+                   (anterior == kModoLectura && display_->Pantalla() == kPantallaLectura)) {
             display_->SetPantalla(kPantallaNinguna);
         }
     }
@@ -467,6 +600,11 @@ private:
             }
             if (ciclo % (500 / IO_PERIODO_MS) == 0) LeerTemperatura();   // MAX6675 necesita >= 220 ms
             LeerTeclasFuncion();
+            // Rafaga de clics del boton BOOT terminada
+            if (clics_ > 0 && xTaskGetTickCount() - ultimo_clic_ > pdMS_TO_TICKS(CLICS_VENTANA_MS)) {
+                int n = clics_.exchange(0);
+                AccionClics(n);
+            }
             RevisarProtecciones();
             ControlarSalidas();
             int modo = modo_;
@@ -474,7 +612,8 @@ private:
             modo_previo = modo;
             if (display_ != nullptr) {
                 int p = display_->Pantalla();
-                int cada = (p == kPantallaEscritura) ? (100 / IO_PERIODO_MS) : (240 / IO_PERIODO_MS);
+                int cada = (p == kPantallaEscritura || p == kPantallaLectura) ? (100 / IO_PERIODO_MS)
+                                                                              : (240 / IO_PERIODO_MS);
                 if (p != kPantallaNinguna && ciclo % cada == 0) display_->Actualizar(DatosPanel());
             }
             ciclo++;
@@ -501,6 +640,7 @@ private:
             case kModoEscritura: return "escritura";
             case kModoPrueba: return "prueba";
             case kModoFalla: return "falla";
+            case kModoLectura: return "lectura";
             default: return "normal";
         }
     }
@@ -614,6 +754,16 @@ private:
         return true;
     }
 
+    static std::string JsonEscapar(const std::string& in) {
+        std::string out;
+        for (char c : in) {
+            if (c == '"' || c == '\\') { out += '\\'; out += c; }
+            else if (c == '\n') out += "\\n";
+            else out += c;
+        }
+        return out;
+    }
+
     static std::string LecturaJson(const LecturaSensor& l) {
         if (!l.presente) return "{\"estado\":\"sensor no encontrado\"}";
         if (!l.ok) return "{\"estado\":\"error de lectura I2C\"}";
@@ -684,8 +834,8 @@ private:
 
         mcp.AddTool("self.braille.modo_escritura",
             "Activa o desactiva el Modo Escritura del traductor Braille. En este modo el usuario escribe "
-            "en Braille con las teclas (dos celdas de 6 puntos); cada caracter se reconoce al soltar las "
-            "teclas y los puntos de lectura lo muestran. Usalo tambien para 'salir del modo escritura'.",
+            "en Braille con las teclas (dos celdas de 6 puntos); cada caracter se reconoce unos segundos "
+            "despues de soltar las teclas y los puntos de lectura lo muestran. Usalo tambien para 'salir del modo escritura'.",
             PropertyList({Property("activar", kPropertyTypeBoolean)}),
             [this](const PropertyList& properties) -> ReturnValue {
                 bool activar = properties["activar"].value<bool>();
@@ -724,6 +874,73 @@ private:
                 texto_.clear();
                 traductor_.Reiniciar();
                 return true;
+            });
+
+        mcp.AddTool("self.braille.tiempo_confirmacion",
+            "Cambia cuantos segundos espera el Modo Escritura, despues de soltar las teclas de una celda, "
+            "antes de reconocer el caracter (de 1 a 10 segundos).",
+            PropertyList({Property("segundos", kPropertyTypeInteger, ESCRITURA_ESPERA_MS / 1000, 1, 10)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                int seg = properties["segundos"].value<int>();
+                CambiarEspera(seg * 1000);
+                return std::string("{\"segundos\":") + std::to_string(seg) + "}";
+            });
+
+        mcp.AddTool("self.braille.modo_lectura",
+            "Activa o desactiva el Modo Lectura del traductor Braille. Mientras este activo, cada vez que "
+            "el usuario diga algo que no sea una orden para el traductor, llama a self.braille.leer_en_braille "
+            "con exactamente lo que dijo.",
+            PropertyList({Property("activar", kPropertyTypeBoolean)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                bool activar = properties["activar"].value<bool>();
+                if (!CambiarModo(activar ? kModoLectura : kModoNormal)) {
+                    return std::string("{\"error\":\"modulo de puntos no disponible\"}");
+                }
+                return std::string("{\"modo\":\"") + NombreModo() + "\"}";
+            });
+
+        mcp.AddTool("self.braille.leer_en_braille",
+            "Modo Lectura: muestra en los puntos de lectura, caracter por caracter, la palabra o frase "
+            "que dijo el usuario (activa el Modo Lectura si hace falta). Despues de llamarla, deletrea en voz "
+            "alta lo que devuelve 'deletrear', con una pausa de 'segundos_por_letra' entre letras, y al "
+            "final di la palabra o frase completa ('decir_al_final'). No agregues otros comentarios.",
+            PropertyList({Property("texto", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                std::string texto = properties["texto"].value<std::string>();
+                if (modo_ != kModoLectura && !CambiarModo(kModoLectura)) {
+                    return std::string("{\"error\":\"modulo de puntos no disponible\"}");
+                }
+                std::string deletreo = IniciarLectura(texto);
+                char seg[16];
+                snprintf(seg, sizeof(seg), "%.1f", vel_ms_ / 1000.0f);
+                return std::string("{\"deletrear\":\"") + JsonEscapar(deletreo) + "\",\"segundos_por_letra\":" +
+                       seg + ",\"decir_al_final\":\"" + JsonEscapar(texto) + "\"}";
+            });
+
+        mcp.AddTool("self.braille.velocidad_lectura",
+            "Cambia la velocidad del deletreo en el Modo Lectura. 'decimas' es el tiempo por letra en "
+            "decimas de segundo (5 = medio segundo, 15 = 1,5 segundos, 50 = 5 segundos). Para 'mas rapido' "
+            "o 'mas lento' usa self.braille.cambiar_velocidad_lectura.",
+            PropertyList({Property("decimas", kPropertyTypeInteger, LECTURA_VELOCIDAD_MS / 100,
+                                   LECTURA_VEL_MIN_MS / 100, LECTURA_VEL_MAX_MS / 100)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                CambiarVelocidad(properties["decimas"].value<int>() * 100);
+                char buf[48];
+                snprintf(buf, sizeof(buf), "{\"segundos_por_letra\":%.1f}", vel_ms_ / 1000.0f);
+                return std::string(buf);
+            });
+
+        mcp.AddTool("self.braille.cambiar_velocidad_lectura",
+            "Hace el deletreo del Modo Lectura mas rapido o mas lento, de medio segundo en medio segundo. "
+            "'sentido' es 'rapido' o 'lento'.",
+            PropertyList({Property("sentido", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                std::string s = properties["sentido"].value<std::string>();
+                bool rapido = s.find("rap") != std::string::npos || s.find("RAP") != std::string::npos;
+                CambiarVelocidad(vel_ms_ + (rapido ? -LECTURA_VEL_PASO_MS : LECTURA_VEL_PASO_MS));
+                char buf[48];
+                snprintf(buf, sizeof(buf), "{\"segundos_por_letra\":%.1f}", vel_ms_ / 1000.0f);
+                return std::string(buf);
             });
 
         mcp.AddTool("self.braille.probar_punto",
@@ -831,6 +1048,11 @@ private:
 public:
     TraductorBrailleBoard() : boot_button_(BOOT_BUTTON_GPIO) {
         InitializeSafeOutputs();
+        {
+            Settings settings("braille", false);
+            espera_ms_ = settings.GetInt("espera_ms", ESCRITURA_ESPERA_MS);
+            vel_ms_ = settings.GetInt("vel_ms", LECTURA_VELOCIDAD_MS);
+        }
         InitializeSpi();
         InitializeLcdDisplay();
         InitializeButtons();
